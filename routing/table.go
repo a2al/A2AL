@@ -124,6 +124,16 @@ func (t *Table) NearestN(target a2al.NodeID, n int) []protocol.NodeInfo {
 	if n <= 0 {
 		return nil
 	}
+	out := t.NearestAll(target)
+	if len(out) > n {
+		out = out[:n]
+	}
+	return out
+}
+
+// NearestAll returns all main-bucket peers (excluding self) sorted by ascending
+// XOR distance to target.
+func (t *Table) NearestAll(target a2al.NodeID) []protocol.NodeInfo {
 	seen := make(map[string]struct{})
 	var out []protocol.NodeInfo
 	for i := range t.b {
@@ -151,9 +161,6 @@ func (t *Table) NearestN(target a2al.NodeID, n int) []protocol.NodeInfo {
 		copy(aj[:], out[j].NodeID)
 		return LessXORDistance(ai, aj, target)
 	})
-	if len(out) > n {
-		out = out[:n]
-	}
 	return out
 }
 
@@ -234,6 +241,38 @@ func (t *Table) AddPunched(n protocol.NodeInfo, meta EntryMeta, addedAt time.Tim
 		return false
 	}
 	return t.b[bi].addOrTouchPunched(cloneNodeInfo(n), meta, addedAt)
+}
+
+// OldestUnverifiedInBucket returns the NodeInfo of the oldest (LRU-position)
+// unverified hearsay entry (VerifiedAt.IsZero()) in the bucket that would hold
+// peer. Returns (NodeInfo{}, false) when every entry has direct verification.
+func (t *Table) OldestUnverifiedInBucket(peer a2al.NodeID) (protocol.NodeInfo, bool) {
+	bi := BucketIndex(t.self, peer)
+	if bi < 0 {
+		return protocol.NodeInfo{}, false
+	}
+	_, info, ok := t.b[bi].oldestUnverifiedInfo()
+	return info, ok
+}
+
+// BucketNodeIDs returns a snapshot of the main-bucket NodeIDs for peer's CPL
+// slot in LRU-to-MRU order. Used by dht.tabAdd to inspect peer health off-lock
+// without holding tabMu across healthMu acquisitions.
+func (t *Table) BucketNodeIDs(peer a2al.NodeID) []a2al.NodeID {
+	bi := BucketIndex(t.self, peer)
+	if bi < 0 || len(t.b[bi].nodes) == 0 {
+		return nil
+	}
+	out := make([]a2al.NodeID, 0, len(t.b[bi].nodes))
+	for _, e := range t.b[bi].nodes {
+		if len(e.info.NodeID) != len(t.self) {
+			continue
+		}
+		var nid a2al.NodeID
+		copy(nid[:], e.info.NodeID)
+		out = append(out, nid)
+	}
+	return out
 }
 
 // OldestPunchedInBucket returns the NodeInfo of the oldest (LRU-position)
@@ -529,6 +568,49 @@ func (t *Table) DebugPeerRows() []PeerDebugRow {
 	return out
 }
 
+// NetSizeSample is a read-only snapshot of one main-bucket entry used by the
+// dht package's display network-size estimator. Pending hearsay entries are
+// intentionally excluded.
+type NetSizeSample struct {
+	Bucket      int
+	NodeID      a2al.NodeID
+	IP          []byte
+	VerifiedAt  time.Time
+	LearnedFrom a2al.NodeID
+	AddedAt     time.Time
+}
+
+// NetSizeSamples returns an immutable read-only snapshot of all main-bucket
+// entries (excluding pending lists and self). Caller must serialize table access.
+func (t *Table) NetSizeSamples() []NetSizeSample {
+	var out []NetSizeSample
+	for bi := range t.b {
+		for _, entry := range t.b[bi].nodes {
+			if len(entry.info.NodeID) != len(t.self) {
+				continue
+			}
+			var nid a2al.NodeID
+			copy(nid[:], entry.info.NodeID)
+			if nid == t.self {
+				continue
+			}
+			var ipCopy []byte
+			if len(entry.info.IP) > 0 {
+				ipCopy = append([]byte(nil), entry.info.IP...)
+			}
+			out = append(out, NetSizeSample{
+				Bucket:      bi,
+				NodeID:      nid,
+				IP:          ipCopy,
+				VerifiedAt:  entry.meta.VerifiedAt,
+				LearnedFrom: entry.meta.LearnedFrom,
+				AddedAt:     entry.addedAt,
+			})
+		}
+	}
+	return out
+}
+
 // refillFutileCooldown returns the minimum wait before the next refill attempt
 // given the number of consecutive futile attempts so far.
 func refillFutileCooldown(futileCount int) time.Duration {
@@ -539,23 +621,18 @@ func refillFutileCooldown(futileCount int) time.Duration {
 	return refillFutileCooldowns[idx]
 }
 
-// BucketDiscoveryCount returns the total number of distinct peers known to
-// bucket bi, counting both main-bucket entries (verified or stale) and
-// pending-list entries (unverified hearsay awaiting a probe).
+// BucketDiscoveryCount returns the number of main-bucket peers in bucket bi.
 //
-// This is the metric the dht layer uses before/after a refill FindNode to
-// decide whether the query actually discovered new peers.  verifiedFreshCount
-// would be the wrong choice here: FindNode results enter the table as hearsay
-// (VerifiedAt = 0) via absorbNodeInfo, so they cannot influence
-// verifiedFreshCount until a later PING promotes them — by which point the
-// outcome record is long since written.
+// Pending hearsay entries are intentionally excluded: pending probing is no
+// longer active in production, so counting unpromotable pending entries would
+// falsely mark a futile refill as improved until pendingTTL expires.
 //
 // Caller must hold the table lock.
 func (t *Table) BucketDiscoveryCount(bi int) int {
 	if bi < 0 || bi >= len(t.b) {
 		return 0
 	}
-	return len(t.b[bi].nodes) + len(t.b[bi].pending)
+	return len(t.b[bi].nodes)
 }
 
 // RecordRefillOutcome updates the futile-attempt counter for bucket bi based on

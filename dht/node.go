@@ -235,6 +235,10 @@ type Node struct {
 
 	addrToID sync.Map // addr.String() → a2al.NodeID (reverse of peers map)
 
+	hearsayMu           sync.Mutex
+	hearsayInFlightID   map[a2al.NodeID]struct{}
+	hearsayInFlightAddr map[string]struct{}
+
 	recvOnce sync.Once
 	wg       sync.WaitGroup
 
@@ -596,6 +600,11 @@ func (n *Node) lookupPeerHealthAware(id a2al.NodeID) (net.Addr, bool) {
 	if a := pa.v6.preferredStable(); a != nil && v6ok {
 		return a, true
 	}
+	// Non-UDP transports (tests, mem) store the only dial target in fallback.
+	// Failures on that path are attributed to v4 (familyFor).
+	if pa.fallback != nil && v4ok {
+		return pa.fallback, true
+	}
 	return nil, false
 }
 
@@ -779,11 +788,46 @@ func (n *Node) tabAdd(ni protocol.NodeInfo, meta routing.EntryMeta, directFrom n
 		n.tabMu.Unlock()
 		return
 	}
-	// Phase 3: before pinging the LRU direct node, check whether a punched
-	// entry exists in this bucket. Punched entries are second-class citizens
-	// and are evicted first — no liveness probe required.
-	punchedOldest, hasPunched := n.table.OldestPunchedInBucket(nid)
-	if hasPunched {
+	// Eviction priority for a verified direct-contact newcomer in a full bucket:
+	//   1. Oldest unverified hearsay entry (VerifiedAt == 0) — no ping needed.
+	//   2. Oldest PeerHealthBad entry (inspected off-lock to preserve lock order:
+	//      never acquire healthMu while holding tabMu).
+	//   3. Oldest punched entry (Phase 3 second-class zone) — no ping needed.
+	//   4. Oldest verified direct entry (LRU) — evict only if PING fails.
+	if unvOldest, hasUnv := n.table.OldestUnverifiedInBucket(nid); hasUnv {
+		var unvID a2al.NodeID
+		copy(unvID[:], unvOldest.NodeID)
+		n.table.Remove(unvID)
+		n.table.Add(ni, meta, now)
+		n.tabMu.Unlock()
+		return
+	}
+	bucketIDs := n.table.BucketNodeIDs(nid)
+	n.tabMu.Unlock()
+
+	var badID a2al.NodeID
+	hasBad := false
+	for _, cand := range bucketIDs {
+		if n.PeerHealthOf(cand) == PeerHealthBad {
+			badID = cand
+			hasBad = true
+			break
+		}
+	}
+
+	n.tabMu.Lock()
+	if n.table.Contains(nid) || n.table.PeerBucketLen(nid) < routing.K {
+		n.table.Add(ni, meta, now)
+		n.tabMu.Unlock()
+		return
+	}
+	if hasBad && n.table.Contains(badID) {
+		n.table.Remove(badID)
+		n.table.Add(ni, meta, now)
+		n.tabMu.Unlock()
+		return
+	}
+	if punchedOldest, hasPunched := n.table.OldestPunchedInBucket(nid); hasPunched {
 		var punchedID a2al.NodeID
 		copy(punchedID[:], punchedOldest.NodeID)
 		n.table.Remove(punchedID)
@@ -832,6 +876,12 @@ func (n *Node) tabNearest(target a2al.NodeID, k int) []protocol.NodeInfo {
 	n.tabMu.RLock()
 	defer n.tabMu.RUnlock()
 	return n.table.NearestN(target, k)
+}
+
+func (n *Node) tabNearestAll(target a2al.NodeID) []protocol.NodeInfo {
+	n.tabMu.RLock()
+	defer n.tabMu.RUnlock()
+	return n.table.NearestAll(target)
 }
 
 // verifiedFreshWindow is the age threshold for Verified-Fresh classification.
@@ -1437,16 +1487,17 @@ func (n *Node) IsPunching(id a2al.NodeID) bool {
 
 // tabNearestHealthy returns up to k routing-table peers sorted first by
 // health state (Good → Unknown → Bad) and then by XOR distance within each
-// group.  This ensures StoreAt and query seeds prefer known-reachable nodes.
+// group.  This ensures StoreAt and FIND_NODE responses prefer known-reachable
+// nodes while keeping Bad peers softly trailing in small networks.
 //
-// Scan width: routing.K*4 instead of routing.K.  The wider scan ensures that
-// reachable (Good/Unknown) nodes are always included in the candidate pool
-// even when unreachable (Bad) peers happen to be XOR-closer to the target.
-// An unreachable peer's effective distance is infinite, so it must not beat
-// a reachable peer simply by having a smaller XOR value.  In large networks
-// the extra overhead is negligible; in small networks it is essential.
+// Scans XOR-sorted peers across the full table rather than pre-truncating at
+// K*4 so that >64 Bad entries cannot crowd Good/Unknown peers out of the
+// selection window; exits early as soon as k Good peers are collected.
 func (n *Node) tabNearestHealthy(target a2al.NodeID, k int) []protocol.NodeInfo {
-	all := n.tabNearest(target, routing.K*4)
+	if k <= 0 {
+		return nil
+	}
+	all := n.tabNearestAll(target)
 	var good, unknown, bad []protocol.NodeInfo
 	for _, ni := range all {
 		var id a2al.NodeID
@@ -1454,15 +1505,22 @@ func (n *Node) tabNearestHealthy(target a2al.NodeID, k int) []protocol.NodeInfo 
 		switch n.PeerHealthOf(id) {
 		case PeerHealthGood:
 			good = append(good, ni)
+			if len(good) >= k {
+				return good[:k]
+			}
 		case PeerHealthBad:
-			bad = append(bad, ni)
+			if len(bad) < k {
+				bad = append(bad, ni)
+			}
 		default:
-			unknown = append(unknown, ni)
+			if len(unknown) < k {
+				unknown = append(unknown, ni)
+			}
 		}
 	}
-	// tabNearest already returns nodes in XOR-ascending order; splitting into
+	// tabNearestAll already returns nodes in XOR-ascending order; splitting into
 	// groups preserves that relative order within each group.
-	result := make([]protocol.NodeInfo, 0, len(all))
+	result := make([]protocol.NodeInfo, 0, min(k, len(good)+len(unknown)+len(bad)))
 	result = append(result, good...)
 	result = append(result, unknown...)
 	result = append(result, bad...)
@@ -1470,6 +1528,44 @@ func (n *Node) tabNearestHealthy(target a2al.NodeID, k int) []protocol.NodeInfo 
 		result = result[:k]
 	}
 	return result
+}
+
+// tabNearestSeed returns XOR-closest routing-table seeds for iterative queries,
+// bounded independently per health track (up to perTrack each of Good, Unknown,
+// and Bad). This guarantees that >64 Bad entries cannot starve the Good/Unknown
+// tracks while still seeding XOR-closest Bad peers into the Bad track.
+func (n *Node) tabNearestSeed(target a2al.NodeID, perTrack int) []protocol.NodeInfo {
+	if perTrack <= 0 {
+		return nil
+	}
+	all := n.tabNearestAll(target)
+	var good, unknown, bad []protocol.NodeInfo
+	for _, ni := range all {
+		var id a2al.NodeID
+		copy(id[:], ni.NodeID)
+		switch n.PeerHealthOf(id) {
+		case PeerHealthGood:
+			if len(good) < perTrack {
+				good = append(good, ni)
+			}
+		case PeerHealthBad:
+			if len(bad) < perTrack {
+				bad = append(bad, ni)
+			}
+		default:
+			if len(unknown) < perTrack {
+				unknown = append(unknown, ni)
+			}
+		}
+		if len(good) >= perTrack && len(unknown) >= perTrack && len(bad) >= perTrack {
+			break
+		}
+	}
+	out := make([]protocol.NodeInfo, 0, len(good)+len(unknown)+len(bad))
+	out = append(out, good...)
+	out = append(out, unknown...)
+	out = append(out, bad...)
+	return out
 }
 
 // recordPeerSeen updates last_seen for nid and increments seenUniqueSinceBoot
@@ -1575,15 +1671,52 @@ func (n *Node) absorbNodeInfo(ni protocol.NodeInfo, learnedFrom a2al.NodeID) {
 		n.healthMu.RLock()
 		hasHistory := n.health[nodeIDKey(id)] != nil
 		n.healthMu.RUnlock()
-		if !hasHistory {
+		addrKey := udp.String()
+		if !hasHistory && n.tryStartHearsayProbe(id, addrKey) {
 			addr := udp // capture for goroutine
+			probeID := id
 			go func() {
+				defer n.finishHearsayProbe(probeID, addrKey)
 				pctx, cancel := context.WithTimeout(n.ctx, rpcAttemptTimeout)
 				defer cancel()
-				n.PingIdentity(pctx, addr) //nolint:errcheck — fire-and-forget
+				n.pingIdentityForID(pctx, probeID, addr) //nolint:errcheck — fire-and-forget
 			}()
 		}
 	}
+}
+
+// tryStartHearsayProbe atomically reserves an in-flight hearsay probe slot for
+// both id and addrKey so concurrent FIND_NODE responses (including multiple
+// claimed IDs sharing one IP:port) cannot launch parallel PING storms.
+func (n *Node) tryStartHearsayProbe(id a2al.NodeID, addrKey string) bool {
+	n.hearsayMu.Lock()
+	defer n.hearsayMu.Unlock()
+	if n.hearsayInFlightID != nil {
+		if _, busy := n.hearsayInFlightID[id]; busy {
+			return false
+		}
+	}
+	if n.hearsayInFlightAddr != nil {
+		if _, busy := n.hearsayInFlightAddr[addrKey]; busy {
+			return false
+		}
+	}
+	if n.hearsayInFlightID == nil {
+		n.hearsayInFlightID = make(map[a2al.NodeID]struct{})
+	}
+	if n.hearsayInFlightAddr == nil {
+		n.hearsayInFlightAddr = make(map[string]struct{})
+	}
+	n.hearsayInFlightID[id] = struct{}{}
+	n.hearsayInFlightAddr[addrKey] = struct{}{}
+	return true
+}
+
+func (n *Node) finishHearsayProbe(id a2al.NodeID, addrKey string) {
+	n.hearsayMu.Lock()
+	delete(n.hearsayInFlightID, id)
+	delete(n.hearsayInFlightAddr, addrKey)
+	n.hearsayMu.Unlock()
 }
 
 func (n *Node) bindPeerLive(id a2al.NodeID, addr net.Addr, rank addrRank) {
@@ -2525,6 +2658,13 @@ func (n *Node) Ping(ctx context.Context, peer net.Addr) error {
 
 // PingIdentity sends PING, waits for PONG, and returns the remote peer's identity extracted from the response. The peer is automatically registered into the routing table and dial address map.
 func (n *Node) PingIdentity(ctx context.Context, peer net.Addr) (*PeerIdentity, error) {
+	return n.pingIdentityForID(ctx, a2al.NodeID{}, peer)
+}
+
+// pingIdentityForID performs PingIdentity; when knownID is non-zero, timeout
+// failure is attributed directly to knownID instead of reverse-looking up
+// addrToID (which may have been overwritten by another NodeID on the same IP:port).
+func (n *Node) pingIdentityForID(ctx context.Context, knownID a2al.NodeID, peer net.Addr) (*PeerIdentity, error) {
 	tx := make([]byte, 20)
 	if _, err := crand.Read(tx); err != nil {
 		return nil, err
@@ -2534,14 +2674,18 @@ func (n *Node) PingIdentity(ctx context.Context, peer net.Addr) (*PeerIdentity, 
 	t0 := time.Now()
 	dec, meta, err := n.sendAndWait(ctx, peer, hdr, body, protocol.MsgPong)
 	if err != nil {
-		if id, ok := n.lookupPeerID(peer); ok && !meta.viaQUIC {
-			// Penalise the address family actually used for the attempt (meta.dialAddr),
-			// not necessarily the caller's stable addr hint.
+		if !meta.viaQUIC {
 			failAddr := meta.dialAddr
 			if failAddr == nil {
 				failAddr = peer
 			}
-			n.recordFailure(id, failAddr)
+			if knownID != (a2al.NodeID{}) {
+				n.recordFailure(knownID, failAddr)
+			} else if id, ok := n.lookupPeerID(peer); ok {
+				// Penalise the address family actually used for the attempt (meta.dialAddr),
+				// not necessarily the caller's stable addr hint.
+				n.recordFailure(id, failAddr)
+			}
 		}
 		return nil, err
 	}
@@ -2623,7 +2767,7 @@ func (n *Node) StoreAt(ctx context.Context, peer net.Addr, storeKey a2al.NodeID,
 }
 
 // rememberStoreSuccess registers dial→nodeID mapping after a successful outbound
-// STORE. Anchor binding is handled by tabAdd (UDP inbound) or explicit beacon paths;
+// STORE. Anchor binding is handled by tabAdd (UDP inbound) or explicit auxiliary paths;
 // do not write Anchor here from outbound dial evidence alone.
 func (n *Node) rememberStoreSuccess(id a2al.NodeID, dial net.Addr) {
 	if dial == nil {

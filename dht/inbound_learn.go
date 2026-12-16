@@ -12,7 +12,7 @@ import (
 )
 
 // lastInboundFreshTTL is how long an observed inbound UDP source address remains
-// eligible for L1 outbound selection (P-Reach §7).
+// eligible for learned-path outbound selection.
 const lastInboundFreshTTL = 5 * time.Minute
 
 // inboundChannel identifies which transport delivered an inbound DHT request.

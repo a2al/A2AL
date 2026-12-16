@@ -96,6 +96,20 @@ type bucket struct {
 	futileCount      int  // consecutive FindNode attempts that yielded no improvement
 }
 
+// oldestUnverifiedInfo returns the NodeInfo of the oldest (LRU-position)
+// unverified hearsay entry (VerifiedAt.IsZero()) in the main bucket, together
+// with its index. Returns (-1, _, false) when every entry has direct-contact
+// verification. Used by full-bucket eviction so verified newcomers displace
+// unverified hearsay before evicting verified or punched nodes.
+func (b *bucket) oldestUnverifiedInfo() (int, protocol.NodeInfo, bool) {
+	for i, e := range b.nodes {
+		if e.meta.VerifiedAt.IsZero() {
+			return i, e.info, true
+		}
+	}
+	return -1, protocol.NodeInfo{}, false
+}
+
 // oldestPunchedInfo returns the NodeInfo of the oldest (LRU-position) punched
 // entry in the main bucket, together with its index. Returns (-1, _, false)
 // when no punched entries exist. Used by the direct-contact eviction path to
@@ -169,7 +183,11 @@ func (b *bucket) addOrTouch(n protocol.NodeInfo, meta EntryMeta, addedAt time.Ti
 			// is no longer a second-class punched citizen.
 			b.nodes[i].isPunched = false
 		}
-		b.touch(i)
+		// Only direct-contact evidence refreshes MRU position; hearsay must
+		// never promote unverified/stale entries ahead of verified peers.
+		if !meta.VerifiedAt.IsZero() {
+			b.touch(i)
+		}
 		return true
 	}
 
@@ -188,6 +206,16 @@ func (b *bucket) addOrTouch(n protocol.NodeInfo, meta EntryMeta, addedAt time.Ti
 
 	// Direct contact, bucket full.
 	//
+	// Evict the oldest unverified hearsay entry first (no ping needed) so
+	// verified newcomers always displace unverified entries before touching
+	// verified punched or direct-contact nodes.
+	if unvIdx, _, hasUnv := b.oldestUnverifiedInfo(); hasUnv {
+		copy(b.nodes[unvIdx:], b.nodes[unvIdx+1:])
+		b.nodes = b.nodes[:len(b.nodes)-1]
+		b.nodes = append(b.nodes, bucketEntry{info: n, meta: meta, addedAt: addedAt})
+		return true
+	}
+
 	// Phase 3: punched entries are second-class citizens. Evict the oldest
 	// punched entry (no ping needed) before falling back to the LRU-ping
 	// path for direct entries. This ensures direct nodes never have to wait

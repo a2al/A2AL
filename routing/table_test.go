@@ -541,3 +541,140 @@ func TestUpdateVerifiedAt(t *testing.T) {
 		t.Fatal("VerifiedAt should match provided time")
 	}
 }
+
+func TestHearsay_DoesNotTouchToMRU(t *testing.T) {
+	var self a2al.NodeID
+	tb := NewTable(self, func(protocol.NodeInfo) bool { return true })
+	h := nodeInfoMSBVariant(0x80, 1)
+	v := nodeInfoMSBVariant(0x80, 2)
+
+	tb.Add(h, hearsayMeta(), time.Now())
+	tb.Add(v, verifiedMeta(), time.Now())
+
+	// Repeated hearsay mentions must NOT move h to MRU ahead of verified v.
+	tb.Add(h, hearsayMeta(), time.Now())
+	oldest, ok := tb.OldestInBucket(a2al.NodeID{0x80})
+	if !ok || oldest.NodeID[31] != 1 {
+		t.Fatalf("hearsay entry should remain LRU (tag=1), got tag=%d", oldest.NodeID[31])
+	}
+
+	// Direct-contact verification DOES move h to MRU.
+	tb.Add(h, verifiedMeta(), time.Now())
+	oldest2, _ := tb.OldestInBucket(a2al.NodeID{0x80})
+	if oldest2.NodeID[31] != 2 {
+		t.Fatalf("verified touch should move h to MRU (leaving v tag=2 at LRU), got tag=%d", oldest2.NodeID[31])
+	}
+}
+
+func TestFullBucket_DirectNewcomerEvictsUnverifiedBeforePunched(t *testing.T) {
+	var self a2al.NodeID
+	pingCalled := false
+	tb := NewTable(self, func(protocol.NodeInfo) bool {
+		pingCalled = true
+		return true
+	})
+
+	// Fill bucket with verified LRU, 1 punched, 1 unverified hearsay, and remaining verified.
+	tb.Add(nodeInfoMSBVariant(0x80, 1), verifiedMeta(), time.Now())
+	punchedNI := nodeInfoMSBVariant(0x80, 2)
+	tb.AddPunched(punchedNI, verifiedMeta(), time.Now())
+	unvNI := nodeInfoMSBVariant(0x80, 3)
+	tb.Add(unvNI, hearsayMeta(), time.Now())
+	for i := byte(4); i <= K; i++ {
+		tb.Add(nodeInfoMSBVariant(0x80, i), verifiedMeta(), time.Now())
+	}
+
+	newcomer := nodeInfoMSBVariant(0x80, 99)
+	if !tb.Add(newcomer, verifiedMeta(), time.Now()) {
+		t.Fatal("direct newcomer should be admitted by evicting unverified hearsay")
+	}
+	if pingCalled {
+		t.Fatal("ping must not be called when an unverified entry can be evicted")
+	}
+	var unvID, punchedID, newID a2al.NodeID
+	copy(unvID[:], unvNI.NodeID)
+	copy(punchedID[:], punchedNI.NodeID)
+	copy(newID[:], newcomer.NodeID)
+	if tb.Contains(unvID) {
+		t.Fatal("unverified entry should have been evicted")
+	}
+	if !tb.Contains(punchedID) || !tb.Contains(newID) {
+		t.Fatal("punched entry and newcomer should both be present")
+	}
+}
+
+func TestBucketDiscoveryCount_ExcludesPending(t *testing.T) {
+	var self a2al.NodeID
+	tb := NewTable(self, func(protocol.NodeInfo) bool { return true })
+	for i := byte(1); i <= K; i++ {
+		tb.Add(nodeInfoMSBVariant(0x80, i), verifiedMeta(), time.Now())
+	}
+	bi := BucketIndex(self, a2al.NodeID{0x80})
+	// Add hearsay into pending while bucket is full.
+	tb.Add(nodeInfoMSBVariant(0x80, 200), hearsayMeta(), time.Now())
+	if got := tb.BucketDiscoveryCount(bi); got != K {
+		t.Fatalf("BucketDiscoveryCount = %d, want %d (must exclude pending)", got, K)
+	}
+}
+
+func TestNetSizeSamples_MainBucketsOnlyAndImmutable(t *testing.T) {
+	var self a2al.NodeID
+	tb := NewTable(self, func(protocol.NodeInfo) bool { return true })
+	now := time.Now().Truncate(time.Second)
+	var src a2al.NodeID
+	src[0] = 0xAA
+
+	// Fill bucket 0 completely so an extra hearsay entry lands in pending.
+	for i := byte(1); i <= K; i++ {
+		ni := nodeInfoMSBVariant(0x80, i)
+		ni.IP = []byte{198, 51, 100, i}
+		tb.Add(ni, EntryMeta{VerifiedAt: now}, now)
+	}
+	// Overflow hearsay into pending in bucket 0 — must NOT appear in snapshot.
+	pendingNI := nodeInfoMSBVariant(0x80, 200)
+	pendingNI.IP = []byte{203, 0, 113, 200}
+	if tb.Add(pendingNI, EntryMeta{LearnedFrom: src}, now) {
+		t.Fatal("expected overflow hearsay to enter pending, not main bucket")
+	}
+	// Add one unverified hearsay entry in bucket 4 (non-full).
+	hearsayNI := nodeInfoMSBVariant(0x08, 7)
+	hearsayNI.IP = []byte{203, 0, 113, 7}
+	if !tb.Add(hearsayNI, EntryMeta{LearnedFrom: src}, now.Add(-time.Hour)) {
+		t.Fatal("expected hearsay in non-full bucket 4 to be admitted")
+	}
+
+	samples := tb.NetSizeSamples()
+	if len(samples) != K+1 {
+		t.Fatalf("NetSizeSamples len = %d, want %d (K main + 1 hearsay, no pending)", len(samples), K+1)
+	}
+
+	var foundHearsay bool
+	for _, s := range samples {
+		if s.NodeID[31] == 200 && s.NodeID[0] == 0x80 {
+			t.Fatal("pending entry leaked into NetSizeSamples")
+		}
+		if s.Bucket == 4 && s.NodeID[31] == 7 {
+			foundHearsay = true
+			if !s.VerifiedAt.IsZero() {
+				t.Error("hearsay sample should have zero VerifiedAt")
+			}
+			if s.LearnedFrom != src {
+				t.Errorf("LearnedFrom = %x, want %x", s.LearnedFrom[:4], src[:4])
+			}
+			if !s.AddedAt.Equal(now.Add(-time.Hour)) {
+				t.Errorf("AddedAt = %v, want %v", s.AddedAt, now.Add(-time.Hour))
+			}
+			// Mutate returned IP slice to ensure immutability.
+			s.IP[0] = 0
+		}
+	}
+	if !foundHearsay {
+		t.Fatal("missing hearsay entry from bucket 4")
+	}
+	// Re-snapshot and confirm table IP was not mutated.
+	for _, s := range tb.NetSizeSamples() {
+		if s.Bucket == 4 && s.NodeID[31] == 7 && s.IP[0] != 203 {
+			t.Fatalf("table IP mutated through snapshot: got %v", s.IP)
+		}
+	}
+}

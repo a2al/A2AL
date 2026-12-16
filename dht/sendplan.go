@@ -131,7 +131,7 @@ func (n *Node) deliver(ctx context.Context, peerID a2al.NodeID, addrHint net.Add
 	}
 
 	// Send: caller already chose a concrete control-plane address. Do not
-	// re-Select onto a stale Anchor (beacon/bootstrap IP change).
+	// re-Select onto a stale Anchor (auxiliary/bootstrap IP change).
 	if n.usableExplicitHint(peerID, addrHint) {
 		meta.dialAddr = addrHint
 		meta.reason = "l0_explicit_hint"

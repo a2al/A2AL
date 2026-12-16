@@ -226,6 +226,8 @@ func insertBad(cands []badCandItem, item badCandItem) []badCandItem {
 //	Bad track   (PeerHealthBad,     queryBeta=3 slots, 1 slot/s):
 //	  Opportunistic probing.  Never blocks the caller; results are drained in the
 //	  background goroutine after the good+unknown tracks finish.
+//	  Unlike Good/Unknown, this track may dial through family back-off
+//	  (lookupPeer) so XOR-close unreachable peers still get lucky retries.
 //
 // Parameters:
 //
@@ -315,12 +317,11 @@ func (q *Query) runIterQuery(
 		}
 	}
 
-	// Seed candidate pools from the local routing table.
-	// Use tabNearest so Bad peers are also seeded into the bad track;
-	// tabNearestHealthy truncates at K and can silently drop all Bad peers.
-	// K*4 widens the initial window so that reachable nodes beyond the first K
-	// XOR-closest (which may all be unreachable) are included as candidates.
-	for _, ni := range n.tabNearest(target, routing.K*4) {
+	// Seed candidate pools from the local routing table with independent per-track
+	// caps (Good, Unknown, Bad). This prevents >64 Bad entries from starving the
+	// Good/Unknown tracks while still seeding XOR-closest Bad peers for rate-limited
+	// retries and speculative ICE punch.
+	for _, ni := range n.tabNearestSeed(target, routing.K*2) {
 		n.absorbNodeInfo(ni, a2al.NodeID{}) // local table: no specific source
 		addCand(ni, 0)
 	}
@@ -358,10 +359,7 @@ func (q *Query) runIterQuery(
 		var id a2al.NodeID
 		copy(id[:], ni.NodeID)
 		base := slotRes{track: track, peer: id, dist: dist, wave: wave}
-		addr, ok := n.lookupPeerHealthAware(id)
-		if !ok {
-			addr, ok = n.lookupPeer(id)
-		}
+		addr, ok := queryDialAddr(n, id, track)
 		if !ok {
 			base.err = errNoDialAddr
 			resultCh <- base
@@ -694,6 +692,20 @@ var ErrNoEndpoint = errors.New("dht: no endpoint record")
 var ErrNoMatchingRecords = errors.New("dht: no matching records")
 
 var errNoDialAddr = errors.New("dht: no dial addr")
+
+// queryDialAddr is the control-plane dial gate for one iterative-query slot.
+// Good and Unknown honor family back-off. The Bad track may fall back to
+// lookupPeer so XOR-close unreachable peers still get rate-limited retries.
+func queryDialAddr(n *Node, id a2al.NodeID, track int) (net.Addr, bool) {
+	addr, ok := n.lookupPeerHealthAware(id)
+	if ok {
+		return addr, true
+	}
+	if track == trackBad {
+		return n.lookupPeer(id)
+	}
+	return nil, false
+}
 
 func filterRecordsAuth(n *Node, targetKey a2al.NodeID, recs []protocol.SignedRecord, now time.Time) []protocol.SignedRecord {
 	var out []protocol.SignedRecord

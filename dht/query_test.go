@@ -314,3 +314,74 @@ func TestBootstrapAddrs_skipNeverDialable(t *testing.T) {
 		t.Fatalf("took %v, should skip without pinging", time.Since(start))
 	}
 }
+
+func TestQueryDialAddr_BackoffByTrack(t *testing.T) {
+	n := newHealthTestNode(t)
+	var raw [32]byte
+	raw[0] = 0x94
+	id := nodeIDFromBytes(raw[:])
+	addr := addrV4(4121)
+	n.BindPeerAddr(id, addr)
+
+	mustDial := func(track int) {
+		t.Helper()
+		got, ok := queryDialAddr(n, id, track)
+		if !ok || got.String() != addr.String() {
+			t.Fatalf("track %d: got %v ok=%v, want %v", track, got, ok, addr)
+		}
+	}
+	mustSkip := func(track int) {
+		t.Helper()
+		got, ok := queryDialAddr(n, id, track)
+		if ok {
+			t.Fatalf("track %d: got %v, want skip during back-off", track, got)
+		}
+	}
+
+	mustDial(trackGood)
+	mustDial(trackUnknown)
+	mustDial(trackBad)
+
+	n.recordFailure(id, addr)
+	if s := n.PeerHealthOf(id); s != PeerHealthUnknown {
+		t.Fatalf("after 1 fail: health=%v, want Unknown", s)
+	}
+	mustSkip(trackGood)
+	mustSkip(trackUnknown)
+	mustDial(trackBad)
+
+	n.recordFailure(id, addr)
+	if s := n.PeerHealthOf(id); s != PeerHealthBad {
+		t.Fatalf("after 2 fails: health=%v, want Bad", s)
+	}
+	mustSkip(trackGood)
+	mustSkip(trackUnknown)
+	mustDial(trackBad)
+
+	n.recordSuccess(id, addr, time.Millisecond)
+	mustDial(trackGood)
+	mustDial(trackUnknown)
+	mustDial(trackBad)
+
+	netw := transport.NewMemNetwork()
+	tr, err := netw.NewTransport("dial-mem")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	var memID [32]byte
+	memID[0] = 0x95
+	mid := nodeIDFromBytes(memID[:])
+	n.BindPeerAddr(mid, tr.LocalAddr())
+	got, ok := queryDialAddr(n, mid, trackUnknown)
+	if !ok || got.String() != tr.LocalAddr().String() {
+		t.Fatalf("mem fallback: got %v ok=%v", got, ok)
+	}
+	n.recordFailure(mid, tr.LocalAddr())
+	if _, ok := queryDialAddr(n, mid, trackUnknown); ok {
+		t.Fatal("mem fallback: Unknown must skip during v4 back-off")
+	}
+	if _, ok := queryDialAddr(n, mid, trackBad); !ok {
+		t.Fatal("mem fallback: Bad track must still dial")
+	}
+}
