@@ -1,6 +1,7 @@
 import {
   esc,
   shortAid,
+  aidAvStyle,
   aliasOf,
   setAliasOf,
   ensureAlias,
@@ -18,6 +19,7 @@ import { openProfileModal } from '../profile-modal.js';
 import { openACLModal } from '../acl-modal.js';
 import { openPublishModal } from '../publish-modal.js';
 import { openGroupBubble } from './group-bubble.js';
+import { QR_ICON_SVG, openQrModal } from '../qr.js';
 
 // ---------------------------------------------------------------------------
 // Local delegation signing — master private key never leaves the browser.
@@ -221,13 +223,35 @@ function fmtTtl(sec) {
   return `${Math.round(sec / 86400)}d`;
 }
 
+function aidStateCls(badgeCls) {
+  if (badgeCls === 'b-green') return 'st-ok';
+  if (badgeCls === 'b-yellow') return 'st-warn';
+  if (badgeCls === 'b-red') return 'st-err';
+  return 'st-off';
+}
+
+function aidStateBadgeHTML(ag, st, label) {
+  const isInactive = st.cls === 'b-gray';
+  return `<span class="k-state ${aidStateCls(st.cls)}" data-aid-badge="${esc(ag.aid)}"><span class="${isInactive ? 'st-ring' : 'st-dot'}"></span>${esc(label)}</span>`;
+}
+
+function applyAidStateBadge(el, st, label) {
+  const isInactive = st.cls === 'b-gray';
+  el.className = `k-state ${aidStateCls(st.cls)}`;
+  el.innerHTML = `<span class="${isInactive ? 'st-ring' : 'st-dot'}"></span>${esc(label)}`;
+}
+
 function tcpDot(ag, t) {
-  if (!ag.service_tcp) return `<span class="tcp-dot tcp-none">—</span> <span class="muted">${esc(t('agent.tcp.none'))}</span>`;
-  if (ag.service_tcp_ok === true)
-    return `<span class="tcp-dot tcp-ok">●</span> <span class="tcp-ok">${esc(t('agent.tcp.ok'))}</span>`;
-  if (ag.service_tcp_ok === false)
-    return `<span class="tcp-dot tcp-fail">●</span> <span class="tcp-fail">${esc(t('agent.tcp.fail'))}</span>`;
-  return `<span class="tcp-dot tcp-unk">●</span> <span class="muted">${esc(t('agent.tcp.unknown'))}</span>`;
+  if (!ag.service_tcp) {
+    return `<span class="k-state st-off"><span class="st-ring"></span>${esc(t('agent.tcp.none'))}</span>`;
+  }
+  if (ag.service_tcp_ok === true) {
+    return `<span class="k-state st-ok"><span class="st-dot"></span>${esc(t('agent.tcp.ok'))}</span>`;
+  }
+  if (ag.service_tcp_ok === false) {
+    return `<span class="k-state st-err"><span class="st-dot"></span>${esc(t('agent.tcp.fail'))}</span>`;
+  }
+  return `<span class="k-state st-warn"><span class="st-dot"></span>${esc(t('agent.tcp.unknown'))}</span>`;
 }
 
 export async function renderAgents(mount, ctx) {
@@ -241,17 +265,41 @@ export async function renderAgents(mount, ctx) {
     return;
   }
 
-  // Top action bar — always visible
+  // Top action bar — PC shows 3 buttons on left; Mobile (<720px) collapses into left [+] dropdown opposite Sort
   const topBar = document.createElement('div');
   topBar.className = 'ag-topbar';
   topBar.innerHTML = `
-    <button type="button" class="btn btn-secondary btn-sm" id="tb-create">+ ${esc(t('agent.action.create'))}</button>
-    <button type="button" class="btn btn-ghost btn-sm" id="tb-import">${esc(t('agent.action.import'))}</button>
-    <button type="button" class="btn btn-ghost btn-sm" id="tb-eth">${esc(t('agent.action.eth'))}</button>
+    <div class="ag-add-wrap" id="tb-add-wrap">
+      <button type="button" class="btn btn-primary ag-add-toggle" id="tb-add-toggle" title="${esc(t('agent.add_menu'))}" aria-expanded="false">+</button>
+      <div class="ag-add-pop">
+        <button type="button" class="btn btn-primary btn-sm" id="tb-create">+ ${esc(t('agent.action.create'))}</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="tb-import">${esc(t('agent.action.import'))}</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="tb-eth">${esc(t('agent.action.eth'))}</button>
+      </div>
+    </div>
     <div class="ag-sortbar" id="tb-sortbar"></div>`;
-  topBar.querySelector('#tb-create').onclick = () => openCreateModal();
-  topBar.querySelector('#tb-import').onclick = () => openImportModal();
-  topBar.querySelector('#tb-eth').onclick = () => openEthModal();
+  const addWrap = topBar.querySelector('#tb-add-wrap');
+  const addToggle = topBar.querySelector('#tb-add-toggle');
+  addToggle.onclick = (ev) => {
+    ev.stopPropagation();
+    const open = addWrap.classList.toggle('open');
+    addToggle.setAttribute('aria-expanded', String(open));
+  };
+  const closeAddMenu = () => {
+    addWrap.classList.remove('open');
+    addToggle.setAttribute('aria-expanded', 'false');
+  };
+  const onAddDocClick = (ev) => {
+    if (!addWrap.isConnected) {
+      document.removeEventListener('click', onAddDocClick);
+      return;
+    }
+    if (!addWrap.contains(ev.target)) closeAddMenu();
+  };
+  document.addEventListener('click', onAddDocClick);
+  topBar.querySelector('#tb-create').onclick = () => { closeAddMenu(); openCreateModal(); };
+  topBar.querySelector('#tb-import').onclick = () => { closeAddMenu(); openImportModal(); };
+  topBar.querySelector('#tb-eth').onclick = () => { closeAddMenu(); openEthModal(); };
   mount.appendChild(topBar);
 
   if (!agents.length) {
@@ -352,73 +400,106 @@ export async function renderAgents(mount, ctx) {
     card.dataset.status = tcpAccentCls(ag);
     card.dataset.aid = ag.aid;
 
-    // ── § Basic info ──
+    const initials = (alias.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '') || ag.aid).slice(0, 2).toUpperCase();
+    const aclPaid = !!(ag.acl && ag.acl.paid && ag.acl.default === 'deny');
+    const aclDeny = !!(ag.acl && ag.acl.default === 'deny');
+    const aclText = aclPaid ? t('acl.badge.billing') : aclDeny ? t('acl.badge.restricted') : t('acl.badge.public');
+    const aclIcon = aclPaid ? '💳 ' : aclDeny ? '🔒 ' : '🌐 ';
+    const aclCls  = aclPaid ? 'md-paid' : aclDeny ? 'md-ok' : 'md-acc';
+
+    // ── § Basic info (Bento Top + 2-Col Middle: Governance Left | Compact 2-Row Local Service Right) ──
     const infoDiv = document.createElement('div');
     infoDiv.className = 'ag2-info';
     infoDiv.innerHTML = `
       <div class="ag2-info-top">
-        <div class="ag2-aid-col">
-          <div class="ag2-aid-row">
-            <span class="ag2-alias" id="ag-alias-${idx}">${esc(alias)}</span>
-            <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.alias.set'))}">✏</button>
-            <span class="aid-short mono">${esc(shortAid(ag.aid))}</span>
-            <button type="button" class="btn btn-ghost btn-xs" data-copy title="Copy AID">\u29c9</button>
-          </div>
-          <div id="ag-alias-form-${idx}" class="field" style="display:none;margin:.35rem 0 .45rem;max-width:16rem">
-            <label>${esc(t('agent.alias.local_label'))}</label>
-            <input type="text" class="ag2-alias-input" maxlength="24"
-              value="${esc(alias)}" placeholder="${esc(t('agent.alias.placeholder'))}"
-              style="width:100%" />
-            <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
-          </div>
-          <div class="ag2-tcp-row">
-            <span data-tcp-status="${esc(ag.aid)}">${tcpDot(ag, t)}</span>
-            ${ag.service_tcp ? `<span class="mono ag2-tcp-addr">${esc(ag.service_tcp)}</span>` : ''}
-            ${isDemoActive ? `<span class="badge b-blue demo-badge">${esc(t('demo.badge'))}</span>` : ''}
-            <button type="button" class="btn btn-ghost btn-xs" data-edit-tcp>${esc(t('agent.tcp.edit'))}</button>
-            ${isDemoActive
-              ? `<button type="button" class="btn btn-ghost btn-xs" data-demo-stop-tcp>${esc(t('demo.stop'))}</button>`
-              : !ag.service_tcp
-                ? `<button type="button" class="btn btn-ghost btn-xs" data-demo-start>${esc(t('demo.btn'))}</button>`
-                : ''}
-          </div>
-          <div id="ag-tcp-form-${idx}" style="display:none;margin:.25rem 0 .4rem">
-            <div style="display:flex;gap:.35rem;flex-wrap:wrap">
-              <input type="text" class="ag2-tcp-input" value="${esc(ag.service_tcp || '')}"
-                placeholder="127.0.0.1:8080 or https://host:443" style="flex:1;min-width:10rem" />
-              <button type="button" class="btn btn-primary btn-sm" data-tcp-save>${esc(t('agent.tcp.save'))}</button>
-              <button type="button" class="btn btn-ghost btn-sm" data-tcp-cancel>${esc(t('common.cancel'))}</button>
+        <div class="ag2-id-left">
+          <div class="ag2-avatar" style="${aidAvStyle(ag.aid)}">${esc(initials)}</div>
+          <div class="ag2-aid-col">
+            <div class="ag2-aid-row">
+              <span class="ag2-alias" id="ag-alias-${idx}">${esc(alias)}</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.alias.set'))}">✎</button>
+              <span class="k-tag">${esc(agentKind(ag.aid))}</span>
+            </div>
+            <div class="ag2-sub-row">
+              <span class="aid-short mono">${esc(shortAid(ag.aid))}</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-copy title="${esc(t('common.copy'))}">\u29c9</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>
             </div>
           </div>
         </div>
         <div class="ag2-badges">
-          <div class="ag2-badge-row">
-            <span class="badge ${esc(st.cls)}" data-aid-badge="${esc(ag.aid)}">● ${esc(t(st.key))}</span>
-            <span class="badge ${(ag.acl && ag.acl.default === 'deny') ? 'b-yellow' : 'b-green'}">${esc((ag.acl && ag.acl.paid && ag.acl.default === 'deny') ? t('acl.badge.billing') : (ag.acl && ag.acl.default === 'deny') ? t('acl.badge.restricted') : t('acl.badge.public'))}</span>
-          </div>
-          <span class="badge b-blue">${esc(agentKind(ag.aid))}</span>
+          ${aidStateBadgeHTML(ag, st, t(st.key))}
+          <span class="k-mode ${aclCls}">${aclIcon}${esc(aclText)}</span>
         </div>
       </div>
-      <div class="ag2-info-bottom">
-        <span class="muted ag2-meta">
-          ${esc(t('agent.last_refresh', { ago: ag.last_publish_at ? relTime(ag.last_publish_at) : '—' }))}
-          &nbsp;·&nbsp;
-          ${esc(t('agent.next_refresh', { eta: ag.next_republish_estimate ? relTime(ag.next_republish_estimate) : '—' }))}
-          ${ag.dht_local_replicas != null ? `&nbsp;·&nbsp;<span data-replicas="${esc(ag.aid)}">${esc(t('agent.dht_replicas', { n: ag.dht_local_replicas, target: 8 }))}</span>` : ''}
-        </span>
-        <div class="ag2-actions">
-          ${!ag.published_to_dht ? `<button type="button" class="btn btn-primary btn-sm" data-pub-now>${esc(t('agent.action.publish'))}</button>` : ''}
-          <button type="button" class="btn btn-secondary btn-sm" data-room>${esc(t('group.bubble.action'))}</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-edit-profile>${esc(t('agent.action.edit_profile'))}</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-edit-acl>${esc(t('agent.action.acl'))}</button>
-          <button type="button" class="btn btn-secondary btn-sm" data-pub>${esc(t('agent.action.republish'))}</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-export>${esc(t('agent.action.export'))}</button>
-          <button type="button" class="btn btn-danger btn-sm" data-del>${esc(t('agent.action.delete'))}</button>
+
+      <div id="ag-alias-form-${idx}" class="field" style="display:none;margin:0;max-width:18rem">
+        <label>${esc(t('agent.alias.local_label'))}</label>
+        <input type="text" class="ag2-alias-input" maxlength="24"
+          value="${esc(alias)}" placeholder="${esc(t('agent.alias.placeholder'))}"
+          style="width:100%" />
+        <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
+      </div>
+
+      <div class="ag2-mid-grid">
+        <div class="ag2-gov-col">
+          <div class="ag2-meta">
+            ${esc(t('agent.sync.prefix'))}${esc(t('agent.last_refresh', { ago: ag.last_publish_at ? relTime(ag.last_publish_at) : '—' }))}
+            · ${esc(t('agent.next_refresh', { eta: ag.next_republish_estimate ? relTime(ag.next_republish_estimate) : '—' }))}
+            ${ag.dht_local_replicas != null ? ` · <strong data-replicas="${esc(ag.aid)}">${esc(t('agent.dht_replicas', { n: ag.dht_local_replicas, target: 8 }))}</strong>` : ''}
+          </div>
+          <div class="ag2-actions">
+            ${ag.published_to_dht
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-pub>${esc(t('agent.action.republish'))}</button>`
+              : `<button type="button" class="btn btn-primary btn-sm" data-pub-now>${esc(t('agent.action.publish'))}</button>`}
+            <button type="button" class="btn btn-secondary btn-sm" data-edit-profile>${esc(t('agent.action.edit_profile'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-edit-acl>${esc(t('agent.action.acl'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-room>${esc(t('group.bubble.action'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-export>${esc(t('agent.action.export'))}</button>
+            <button type="button" class="btn btn-danger btn-sm" data-del>${esc(t('agent.action.delete'))}</button>
+          </div>
+        </div>
+
+        <div class="k-tile ag2-endpoint-tile">
+          <div class="ag2-ep-row1">
+            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+              <span class="ag2-ep-title">${esc(t('agent.endpoint.title'))}</span>
+              <span data-tcp-status="${esc(ag.aid)}">${tcpDot(ag, t)}</span>
+            </div>
+            ${isDemoActive ? `<span class="k-mode md-acc">⚡ ${esc(t('demo.badge'))}</span>` : ''}
+          </div>
+          <div class="ag2-ep-row2">
+            ${ag.service_tcp
+              ? `<span class="mono ag2-tcp-addr">${esc(ag.service_tcp)}</span>`
+              : `<span class="muted" style="font-size:.77rem">—</span>`}
+            <div style="display:flex;gap:5px;flex-shrink:0;">
+              <button type="button" class="btn btn-secondary btn-xs" data-edit-tcp>${esc(t('agent.tcp.edit'))}</button>
+              ${isDemoActive
+                ? `<button type="button" class="btn btn-secondary btn-xs" data-demo-stop-tcp>${esc(t('demo.stop'))}</button>`
+                : !ag.service_tcp
+                  ? `<button type="button" class="btn btn-soft btn-xs" data-demo-start>⚡ ${esc(t('demo.btn'))}</button>`
+                  : ''}
+            </div>
+          </div>
+          <div id="ag-tcp-form-${idx}" style="display:none;padding-top:6px;border-top:1px solid var(--border-soft)">
+            <div style="display:flex;gap:5px;flex-wrap:wrap">
+              <input type="text" class="ag2-tcp-input" value="${esc(ag.service_tcp || '')}"
+                placeholder="127.0.0.1:8080 or https://host:443" style="flex:1;min-width:8rem;height:30px;min-height:30px" />
+              <button type="button" class="btn btn-primary btn-xs" data-tcp-save style="height:30px;min-height:30px">${esc(t('agent.tcp.save'))}</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-tcp-cancel style="height:30px;min-height:30px">${esc(t('common.cancel'))}</button>
+            </div>
+          </div>
         </div>
       </div>`;
 
-    // copy AID
+    // copy AID & QR
     infoDiv.querySelector('[data-copy]').onclick = () => copyText(ag.aid);
+    infoDiv.querySelector('[data-qr]').onclick = () => openQrModal(ctx, {
+      title: t('qr.title.agent'),
+      subtitle: aliasOf(ag.aid) || '',
+      kind: 'aid',
+      value: ag.aid,
+    });
 
     // alias edit
     const aliasForm = infoDiv.querySelector(`#ag-alias-form-${idx}`);
@@ -432,15 +513,11 @@ export async function renderAgents(mount, ctx) {
       const finalAlias = v || nextUniqueDefaultAlias();
       setAliasOf(ag.aid, finalAlias);
       const existing = infoDiv.querySelector(`#ag-alias-${idx}`);
-      const aidRow = infoDiv.querySelector('.ag2-aid-row');
-      if (existing) {
-        existing.textContent = finalAlias;
-      } else {
-        const sp = document.createElement('span');
-        sp.className = 'ag2-alias';
-        sp.id = `ag-alias-${idx}`;
-        sp.textContent = finalAlias;
-        aidRow.insertBefore(sp, aidRow.firstChild);
+      if (existing) existing.textContent = finalAlias;
+      const avEl = infoDiv.querySelector('.ag2-avatar');
+      if (avEl) {
+        const nextInit = (finalAlias.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '') || ag.aid).slice(0, 2).toUpperCase();
+        avEl.textContent = nextInit;
       }
       aliasForm.style.display = 'none';
     };
@@ -508,7 +585,8 @@ export async function renderAgents(mount, ctx) {
         setLoading(btn, false);
       }
     };
-    infoDiv.querySelector('[data-pub]').onclick = (ev) => doPublish(ev.currentTarget);
+    const pubBtn = infoDiv.querySelector('[data-pub]');
+    if (pubBtn) pubBtn.onclick = (ev) => doPublish(ev.currentTarget);
     const pubNow = infoDiv.querySelector('[data-pub-now]');
     if (pubNow) pubNow.onclick = (ev) => doPublish(ev.currentTarget);
 
@@ -558,20 +636,20 @@ export async function renderAgents(mount, ctx) {
         const row = document.createElement('div');
         row.className = 'ag2-svc-row';
         const isDemo = svc.topic === 'demo.echo';
-        const protos = (svc.protocols || []).map((p) => `<span class="badge b-gray">${esc(p)}</span>`).join(' ');
+        const protos = (svc.protocols || []).map((p) => `<span class="k-tag mono">${esc(p)}</span>`).join(' ');
         const tags = (svc.tags || []).map((x) => `<span class="muted">#${esc(x)}</span>`).join(' ');
         const ttlStr = fmtTtl(svc.ttl);
         row.innerHTML = `
           <div class="ag2-svc-top">
             <span class="svc-name">${esc(svc.topic || '')}</span>
-            ${isDemo ? `<span class="badge b-blue demo-badge">${esc(t('demo.badge'))}</span>` : ''}
+            ${isDemo ? `<span class="k-mode md-acc">⚡ ${esc(t('demo.badge'))}</span>` : ''}
             ${protos}
             <span class="muted ag2-svc-ttl">${esc(t('agent.svc.ttl', { v: ttlStr }))}</span>
             <span class="ag2-svc-actions">
               ${isDemo
-                ? `<button type="button" class="btn btn-ghost btn-xs" data-demo-stop>${esc(t('demo.stop'))}</button>`
-                : `<button type="button" class="btn btn-ghost btn-xs" data-ed>${esc(t('service.action.edit'))}</button>
-                   <button type="button" class="btn btn-ghost btn-xs" data-un>${esc(t('service.action.unpublish'))}</button>`}
+                ? `<button type="button" class="btn btn-secondary btn-xs" data-demo-stop>${esc(t('demo.stop'))}</button>`
+                : `<button type="button" class="btn btn-secondary btn-xs" data-ed>${esc(t('service.action.edit'))}</button>
+                   <button type="button" class="btn btn-danger btn-xs" data-un>${esc(t('service.action.unpublish'))}</button>`}
             </span>
           </div>
           ${svc.name || svc.brief || tags ? `<div class="ag2-svc-detail">
@@ -629,7 +707,7 @@ export async function renderAgents(mount, ctx) {
     FNS.forEach(({ key, label }) => {
       const btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'btn btn-ghost btn-sm ag2-fn-btn';
+      btn.className = 'btn btn-secondary btn-sm ag2-fn-btn';
       btn.dataset.fn = key;
       btn.textContent = label;
       fnBar.appendChild(btn);
@@ -1472,8 +1550,7 @@ export async function renderAgents(mount, ctx) {
         const badge = mount.querySelector(`[data-aid-badge="${ag.aid}"]`);
         if (badge) {
           const st = agentStatus(ag);
-          badge.className = `badge ${st.cls}`;
-          badge.textContent = `● ${t(st.key)}`;
+          applyAidStateBadge(badge, st, t(st.key));
         }
         const rep = mount.querySelector(`[data-replicas="${CSS.escape(ag.aid)}"]`);
         if (rep && ag.dht_local_replicas != null) {
@@ -1522,8 +1599,7 @@ export async function renderAgents(mount, ctx) {
         const ag = agents.find(a => a.aid === aid);
         if (!ag) return;
         const st = agentStatus(ag);
-        badge.className = `badge ${st.cls}`;
-        badge.textContent = `● ${t(st.key)}`;
+        applyAidStateBadge(badge, st, t(st.key));
       } catch (_) {}
     }));
   }, 120000);

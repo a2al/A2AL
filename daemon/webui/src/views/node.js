@@ -3,6 +3,7 @@ import { getToken, setToken, api } from '../api.js';
 import { vaultSave, vaultIsLocked, vaultHasStored, vaultUnlock, vaultClear,
          shadowHas, shadowSave, shadowClear, shadowVerify } from '../vault.js';
 import { lampHTML, mountRemoteAdmin } from '../remote-admin-panel.js';
+import { QR_ICON_SVG, openQrModal } from '../qr.js';
 
 const RESTART_FIELDS = new Set([
   'listen_addr',
@@ -83,44 +84,70 @@ export async function renderNode(mount, ctx) {
   }
 
   const nat = NAT[host.nat_type_label] || NAT.unknown;
+  const natStCls = nat.cls === 'b-green' ? 'st-ok' : nat.cls === 'b-yellow' ? 'st-warn' : nat.cls === 'b-red' ? 'st-err' : 'st-off';
+
   const card = document.createElement('div');
   card.className = 'card';
   card.innerHTML = `
-    <div class="card-h">${esc(t('node.title'))}</div>
-    <div class="card-b">
-      <div class="meta-item" style="margin-bottom:.5rem;justify-content:space-between;gap:.6rem">
-        <div style="display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;min-width:0">
-          <span class="meta-label">${esc(t('node.aid'))}</span>
-          <span class="mono">${esc(shortAid(host.address))}</span>
-          <button type="button" class="btn btn-ghost btn-sm" data-copy-node>⧉</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="showFullAid">${esc(t('node.full_aid'))}</button>
+    <div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <span>${esc(t('node.title'))}</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="raOpen" style="flex-shrink:0">
+        ${lampHTML(!!ra.enabled, esc)} ${esc(t('node.ra.btn'))}
+      </button>
+    </div>
+    <div class="card-b" style="display:flex;flex-direction:column;gap:9px">
+      <div class="k-tile node-aid-tile">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0">
+            <span class="meta-label">${esc(t('node.aid'))}</span>
+            <span class="mono" style="font-weight:600">${esc(shortAid(host.address))}</span>
+            <button type="button" class="btn btn-ghost btn-xs" data-copy-node title="${esc(t('common.copy'))}">⧉</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-qr-node title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-xs" id="showFullAid">${esc(t('node.full_aid'))}</button>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm" id="raOpen" style="flex-shrink:0">
-          ${lampHTML(!!ra.enabled, esc)} ${esc(t('node.ra.btn'))}
-        </button>
+        <pre id="fullAid" class="hidden mono" style="font-size:12px;white-space:pre-wrap;word-break:break-all;margin:7px 0 0;padding-top:7px;border-top:1px dashed var(--border)">${esc(host.address)}</pre>
       </div>
-      <pre id="fullAid" class="hidden mono" style="font-size:.75rem;white-space:pre-wrap">${esc(host.address)}</pre>
-      <div style="display:grid;gap:.35rem;font-size:.85rem">
-        <div>${esc(t('node.dht'))}: <span class="mono">${esc(host.dht_addr || '—')}</span> · ${esc(t('node.quic'))}: <span class="mono">${esc(host.quic_addr || '—')}</span></div>
-        <div>${esc(t('node.nat'))}: <span class="badge ${nat.cls}">${esc(t(nat.key))}</span>
-        ${host.observed_host ? ` · ${esc(t('node.observed'))}: ${esc(host.observed_host)}:${esc(String(host.observed_port))}` : ''}</div>
-        <div>${esc(t('node.peers'))}: ${esc(String(stats.total_peers ?? 0))}</div>
-        <div>
-          ${esc(t('node.auto_refresh'))}:
-          <span class="badge ${status.auto_publish ? 'b-green' : 'b-gray'}">${status.auto_publish ? esc(t('node.auto_refresh.on')) : esc(t('node.auto_refresh.off'))}</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="togPub">${status.auto_publish ? esc(t('node.auto_refresh.disable')) : esc(t('node.auto_refresh.enable'))}</button>
+      <div class="node-meta-grid">
+        <div class="k-tile node-tile">
+          <div class="node-tile-lbl">${esc(t('node.dht'))} / ${esc(t('node.quic'))}</div>
+          <div class="mono" style="font-size:12.5px">${esc(t('node.dht'))}: ${esc(host.dht_addr || '—')}</div>
+          <div class="mono" style="font-size:12.5px">${esc(t('node.quic'))}: ${esc(host.quic_addr || '—')}</div>
         </div>
-        <div class="muted">
+        <div class="k-tile node-tile">
+          <div class="node-tile-lbl">${esc(t('node.nat'))} / ${esc(t('node.observed'))}</div>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px">
+            <span class="k-state ${natStCls}"><i class="st-dot"></i>${esc(t(nat.key))}</span>
+          </div>
+          ${host.observed_host ? `<div class="mono muted" style="font-size:12px;margin-top:4px;word-break:break-all">${esc(t('node.observed'))}: ${esc(host.observed_host)}:${esc(String(host.observed_port))}</div>` : ''}
+        </div>
+        <div class="k-tile node-tile" style="display:flex;flex-direction:column;justify-content:space-between">
+          <div class="node-tile-lbl">${esc(t('node.visible_peers'))}</div>
+          <div style="font-weight:700;font-size:1.35rem;line-height:1.15">${esc(String(stats.total_peers ?? 0))}</div>
+        </div>
+      </div>
+      <div class="k-tile node-pub-tile">
+        <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap">
+          <span class="meta-label">${esc(t('node.auto_refresh'))}</span>
+          <span class="k-state ${status.auto_publish ? 'st-ok' : 'st-off'}"><i class="st-dot"></i>${status.auto_publish ? esc(t('node.auto_refresh.on')) : esc(t('node.auto_refresh.off'))}</span>
+          <button type="button" class="btn btn-secondary btn-xs" id="togPub">${status.auto_publish ? esc(t('node.auto_refresh.disable')) : esc(t('node.auto_refresh.enable'))}</button>
+        </div>
+        <div class="muted" style="font-size:12px">
           ${esc(t('node.last_refresh', { ago: status.node_last_publish_at ? relTime(status.node_last_publish_at) : '—' }))}
           · ${esc(t('node.next_refresh', { eta: status.node_next_republish_estimate ? relTime(status.node_next_republish_estimate) : '—' }))}
         </div>
-        <div id="raMount" class="ra-inline hidden"></div>
       </div>
+      <div id="raMount" class="ra-inline hidden"></div>
     </div>`;
   root.appendChild(card);
   card.querySelector('[data-copy-node]').onclick = () => {
     navigator.clipboard.writeText(host.address).then(() => toast(t('common.copied'), 'ok', 1200));
   };
+  card.querySelector('[data-qr-node]').onclick = () => openQrModal(ctx, {
+    title: t('qr.title.node'),
+    kind: 'aid',
+    value: host.address,
+  });
   card.querySelector('#showFullAid').onclick = () => {
     card.querySelector('#fullAid').classList.toggle('hidden');
   };
@@ -152,8 +179,9 @@ export async function renderNode(mount, ctx) {
 
   const cfgCard = document.createElement('div');
   cfgCard.className = 'card';
-  cfgCard.innerHTML = `<div class="card-h">${esc(t('node.config.title'))}</div><div class="card-b" id="cfgMount"></div>`;
+  cfgCard.innerHTML = `<div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px"><span>${esc(t('node.config.title'))}</span><div id="cfgActs" style="display:flex;gap:6px"></div></div><div class="card-b" id="cfgMount" style="padding:0"></div>`;
   root.appendChild(cfgCard);
+  const cfgActs = cfgCard.querySelector('#cfgActs');
   const cfgMount = cfgCard.querySelector('#cfgMount');
 
   let schema = {};
@@ -163,6 +191,7 @@ export async function renderNode(mount, ctx) {
     schema = typeof sch === 'string' ? JSON.parse(sch) : sch;
     cfg = cf;
   } catch (e) {
+    cfgMount.style.padding = '14px 18px';
     cfgMount.textContent = t('common.error', { msg: e.message });
     return;
   }
@@ -172,75 +201,84 @@ export async function renderNode(mount, ctx) {
 
   function renderCfg() {
     if (editing) return renderCfgEdit();
-    cfgMount.innerHTML = `<div style="text-align:right;margin-bottom:.5rem"><button type="button" class="btn btn-secondary btn-sm" id="cfgEd">${esc(t('node.config.edit'))}</button></div>`;
-    const tbl = document.createElement('table');
-    tbl.className = 'cfg-table';
-    const tb = document.createElement('tbody');
+    cfgActs.innerHTML = `<button type="button" class="btn btn-secondary btn-sm" id="cfgEd">${esc(t('node.config.edit'))}</button>`;
+    cfgMount.innerHTML = '';
+    const grid = document.createElement('div');
+    grid.className = 'cfg-grid';
     for (const k of props) {
       const val = cfg[k];
-      const tr = document.createElement('tr');
-      const keyTd = document.createElement('td');
-      keyTd.className = 'cfg-key';
-      keyTd.textContent = k;
+      const row = document.createElement('div');
+      row.className = 'cfg-row';
+      const keyEl = document.createElement('div');
+      keyEl.className = 'cfg-row-k';
+      keyEl.textContent = k;
       if (RESTART_FIELDS.has(k)) {
         const sp = document.createElement('span');
         sp.className = 'restart-badge';
         sp.textContent = t('node.config.restart_needed');
         sp.title = t('node.config.restart_tooltip');
-        keyTd.appendChild(sp);
+        keyEl.appendChild(sp);
       }
-      const valTd = document.createElement('td');
-      valTd.className = 'cfg-val';
+      const valEl = document.createElement('div');
+      valEl.className = 'cfg-row-v';
       if (k === 'api_token' && val === '***') {
-        valTd.innerHTML = `<span class="badge b-blue">set</span>`;
+        valEl.innerHTML = `<span class="badge k-tag">set</span>`;
       } else if (cfgIsEmpty(k, val)) {
         const note = CFG_EMPTY_NOTES[k];
-        valTd.textContent = note ? `— (${note})` : '—';
-        if (note) valTd.classList.add('muted');
+        valEl.textContent = note ? `— (${note})` : '—';
+        if (note) valEl.classList.add('muted');
       } else if (Array.isArray(val)) {
-        valTd.textContent = val.length ? val.join(', ') : '—';
+        valEl.textContent = val.length ? val.join(', ') : '—';
       } else if (typeof val === 'boolean') {
-        valTd.textContent = String(val);
+        valEl.textContent = String(val);
       } else {
-        valTd.textContent = String(val);
+        valEl.textContent = String(val);
       }
       if (!cfgIsDefault(k, val) && !cfgIsEmpty(k, val)) {
         const d = document.createElement('div');
         d.className = 'muted';
         d.style.fontSize = '0.72rem';
         d.textContent = `${t('node.config.default')}: ${JSON.stringify(CFG_DEFAULTS[k])}`;
-        valTd.appendChild(d);
+        valEl.appendChild(d);
       }
-      tr.appendChild(keyTd);
-      tr.appendChild(valTd);
-      tb.appendChild(tr);
+      row.appendChild(keyEl);
+      row.appendChild(valEl);
+      grid.appendChild(row);
     }
-    tbl.appendChild(tb);
-    cfgMount.appendChild(tbl);
-    cfgMount.querySelector('#cfgEd').onclick = () => {
+    cfgMount.appendChild(grid);
+    cfgActs.querySelector('#cfgEd').onclick = () => {
       editing = true;
       renderCfg();
     };
   }
 
   function renderCfgEdit() {
-    cfgMount.innerHTML = `<div style="text-align:right;margin-bottom:.5rem;gap:.35rem;display:flex;justify-content:flex-end">
-      <button type="button" class="btn btn-secondary btn-sm" id="cfgCx">${esc(t('node.config.cancel'))}</button>
-      <button type="button" class="btn btn-primary btn-sm" id="cfgSv">${esc(t('node.config.save'))}</button>
-    </div><div id="cfgForm"></div>`;
+    cfgActs.innerHTML = `<button type="button" class="btn btn-secondary btn-sm" id="cfgCx">${esc(t('node.config.cancel'))}</button>
+      <button type="button" class="btn btn-primary btn-sm" id="cfgSv">${esc(t('node.config.save'))}</button>`;
+    cfgMount.innerHTML = `<div class="cfg-grid" id="cfgForm"></div>`;
     const form = cfgMount.querySelector('#cfgForm');
     const inputs = {};
     for (const k of props) {
-      const wrap = document.createElement('div');
-      wrap.className = 'field';
-      const lab = document.createElement('label');
-      lab.textContent = k;
-      wrap.appendChild(lab);
+      const row = document.createElement('div');
+      row.className = 'cfg-row';
+      const keyEl = document.createElement('div');
+      keyEl.className = 'cfg-row-k';
+      keyEl.textContent = k;
+      if (RESTART_FIELDS.has(k)) {
+        const sp = document.createElement('span');
+        sp.className = 'restart-badge';
+        sp.textContent = t('node.config.restart_needed');
+        sp.title = t('node.config.restart_tooltip');
+        keyEl.appendChild(sp);
+      }
+      const valEl = document.createElement('div');
+      valEl.className = 'cfg-row-v';
       const v = cfg[k];
       let inp;
       if (k === 'bootstrap') {
         inp = document.createElement('textarea');
         inp.rows = 2;
+        inp.style.width = '100%';
         inp.value = Array.isArray(v) ? v.join('\n') : '';
       } else if (typeof v === 'boolean') {
         inp = document.createElement('input');
@@ -249,18 +287,21 @@ export async function renderNode(mount, ctx) {
       } else {
         inp = document.createElement('input');
         inp.type = 'text';
+        inp.style.width = '100%';
         inp.value = v === '***' ? '' : v != null ? String(v) : '';
       }
       inp.dataset.key = k;
-      wrap.appendChild(inp);
-      form.appendChild(wrap);
+      valEl.appendChild(inp);
+      row.appendChild(keyEl);
+      row.appendChild(valEl);
+      form.appendChild(row);
       inputs[k] = inp;
     }
-    cfgMount.querySelector('#cfgCx').onclick = () => {
+    cfgActs.querySelector('#cfgCx').onclick = () => {
       editing = false;
       renderCfg();
     };
-    cfgMount.querySelector('#cfgSv').onclick = async (ev) => {
+    cfgActs.querySelector('#cfgSv').onclick = async (ev) => {
       const b = ev.currentTarget;
       setLoading(b, true);
       const patch = {};
@@ -301,7 +342,7 @@ export async function renderNode(mount, ctx) {
 
   renderCfg();
 
-  // ── Token card ──────────────────────────────────────────────────────────────
+  // ── Token card (restored at bottom below Configuration) ────────────────────
   const tok = document.createElement('div');
   tok.className = 'card';
   root.appendChild(tok);

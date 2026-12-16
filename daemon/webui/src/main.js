@@ -12,6 +12,30 @@ import { hydrateAddressBook } from './address-book.js';
 
 let tab = 'agents';
 let _ver = ''; // cached version string, populated by refreshHeader()
+let _telOpen = false; // mobile telemetry drawer state
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+}
+
+function setTheme(theme) {
+  const next = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem('a2al_theme', next); } catch (_) {}
+  const btn = document.getElementById('hdrTheme');
+  if (btn) btn.textContent = next === 'dark' ? '☀️' : '🌙';
+}
+
+function natLabelForHeader(code) {
+  if (!code || code === 'unknown') return '—';
+  const map = {
+    full_cone: 'node.nat.full_cone',
+    restricted: 'node.nat.restricted',
+    port_restricted: 'node.nat.port_restricted',
+    symmetric: 'node.nat.symmetric',
+  };
+  return map[code] ? t(map[code]) : String(code);
+}
 
 /** Open a modal. onMount receives (modalEl, { close }). */
 function openModal({ title, body, footer, wide, cls, noBackdropClose, onMount, onClose }) {
@@ -70,40 +94,82 @@ function copyText(s) {
 
 /** Refresh the sticky header status row. Uses IDs to update in-place. */
 async function refreshHeader() {
+  const pill = document.getElementById('statusPill');
   const dot = document.getElementById('statusDot');
   const meta = document.getElementById('headerMeta');
   const stLabel = document.getElementById('stLabel');
   if (!dot || !meta || !stLabel) return;
   try {
     const [host, stats, status] = await Promise.all([api('/debug/host'), api('/debug/stats'), api('/status')]);
-    dot.className = 'status-dot ok';
+    if (pill) pill.className = 'k-state st-ok';
+    dot.className = 'st-dot';
     stLabel.textContent = t('status.online');
     meta.innerHTML = '';
-    const add = (label, text) => {
-      const d = document.createElement('div');
-      d.className = 'meta-item';
-      d.innerHTML = `<span class="meta-label">${esc(label)}</span> ${esc(text)}`;
-      meta.appendChild(d);
+
+    const mainRow = document.createElement('div');
+    mainRow.className = 'header-meta-main';
+
+    const ps = status?.persistent_service;
+    const applySvcBadge = (el) => {
+      if (!el || ps === undefined) return;
+      el.classList.remove('hidden');
+      el.className = `${el.id === 'svcBadge' ? 'svc-badge-pc ' : 'header-meta-mob-svc '}k-mode ${ps ? 'md-ok' : 'md-warn'}`;
+      el.textContent = t(ps ? 'node.service.persistent' : 'node.service.transient');
+      el.title = t(ps ? 'node.service.persistent_tip' : 'node.service.transient_tip');
+      el.style.cursor = ps ? 'default' : 'pointer';
+      el.onclick = ps ? null : () => openServiceModal();
     };
+    applySvcBadge(document.getElementById('svcBadge'));
+
+    if (ps !== undefined) {
+      const mobSvc = document.createElement('span');
+      applySvcBadge(mobSvc);
+      mainRow.appendChild(mobSvc);
+    }
+
     const aidItem = document.createElement('div');
     aidItem.className = 'meta-item';
-    aidItem.innerHTML = `<span class="meta-label">${esc(t('node.aid'))}</span> ${aidExpandHTML(host.address)} <button type="button" class="btn btn-ghost btn-xs" data-copy-node-aid title="Copy AID">\u29c9</button>`;
+    aidItem.innerHTML = `<span class="meta-label">${esc(t('node.aid'))}</span> ${aidExpandHTML(host.address)} <button type="button" class="btn btn-ghost btn-xs" data-copy-node-aid title="${esc(t('common.copy'))}">\u29c9</button>`;
     aidItem.querySelector('.aid-expand').onclick = (ev) => toggleAidExpand(ev.currentTarget);
     aidItem.querySelector('[data-copy-node-aid]').onclick = () => copyText(host.address);
-    meta.appendChild(aidItem);
-    add('Tangled', host.dht_addr || '—');
-    add('QUIC', host.quic_addr || '—');
-    add(t('node.peers'), String(stats.total_peers ?? 0));
-    // Service-mode badge
-    const badge = document.getElementById('svcBadge');
-    if (badge && status?.persistent_service !== undefined) {
-      const ps = status.persistent_service;
-      badge.className = ps ? 'badge b-green' : 'badge b-yellow';
-      badge.textContent = t(ps ? 'node.service.persistent' : 'node.service.transient');
-      badge.title = t(ps ? 'node.service.persistent_tip' : 'node.service.transient_tip');
-      badge.style.cursor = ps ? 'default' : 'pointer';
-      badge.onclick = ps ? null : () => openServiceModal();
-    }
+    mainRow.appendChild(aidItem);
+
+    const addExtra = (label, text) => {
+      const d = document.createElement('div');
+      d.className = 'meta-item header-meta-pc-extra';
+      d.innerHTML = `<span class="meta-label">${esc(label)}</span> <span class="mono">${esc(text)}</span>`;
+      mainRow.appendChild(d);
+    };
+    const natTxt = natLabelForHeader(host.nat_type_label);
+    addExtra('Tangled', host.dht_addr || '—');
+    addExtra('QUIC', host.quic_addr || '—');
+    if (natTxt !== '—') addExtra('NAT', natTxt);
+
+    const peersEl = document.createElement('div');
+    peersEl.className = 'meta-item';
+    peersEl.innerHTML = `<span class="meta-label">${esc(t('node.peers'))}</span> <strong>${esc(String(stats.total_peers ?? 0))}</strong>`;
+    mainRow.appendChild(peersEl);
+    meta.appendChild(mainRow);
+
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'tel-toggle-mob';
+    toggleBtn.textContent = `${t(_telOpen ? 'header.collapse' : 'header.details')} ${_telOpen ? '▴' : '▾'}`;
+    meta.appendChild(toggleBtn);
+
+    const drawer = document.createElement('div');
+    drawer.className = `tel-drawer-mob${_telOpen ? '' : ' hidden'}`;
+    drawer.innerHTML = `
+      <div><span class="meta-label">Tangled:</span> <code class="mono">${esc(host.dht_addr || '—')}</code></div>
+      <div><span class="meta-label">QUIC:</span> <code class="mono">${esc(host.quic_addr || '—')}</code></div>
+      ${natTxt !== '—' ? `<div><span class="meta-label">NAT:</span> <strong>${esc(natTxt)}</strong></div>` : ''}`;
+    meta.appendChild(drawer);
+
+    toggleBtn.onclick = () => {
+      _telOpen = !_telOpen;
+      drawer.classList.toggle('hidden', !_telOpen);
+      toggleBtn.textContent = `${t(_telOpen ? 'header.collapse' : 'header.details')} ${_telOpen ? '▴' : '▾'}`;
+    };
 
     // Update footer version — build display string once, reuse on language switch.
     if (status?.version) {
@@ -113,7 +179,8 @@ async function refreshHeader() {
       if (el) el.textContent = _ver;
     }
   } catch (e) {
-    dot.className = 'status-dot err';
+    if (pill) pill.className = 'k-state st-err';
+    dot.className = 'st-dot';
     stLabel.textContent = t('status.offline');
     meta.innerHTML = `<span class="muted">${esc(t('daemon.unreachable'))} — ${esc(t('daemon.unreachable_hint'))}</span>`;
   }
@@ -202,15 +269,34 @@ function renderShell() {
   const app = document.getElementById('app');
   if (!app) return;
   const loc = getLocale();
+  const isDark = currentTheme() === 'dark';
 
   app.innerHTML = `
     <header class="app-header">
-      <h1><span class="status-dot" id="statusDot"></span> a2ald · <span id="stLabel" class="muted">${esc(t('status.connecting'))}</span> <span id="svcBadge" style="cursor:default"></span></h1>
-      <nav class="nav-tabs" id="navTabs"></nav>
-      <div class="lang-btns" id="langBtns"></div>
-      <button type="button" class="btn btn-ghost btn-sm" id="hdrPw" title="${esc(t('webui.access.title'))}">⚙</button>
-      <button type="button" class="btn btn-ghost btn-sm" id="hdrRefresh" title="${esc(t('common.refresh'))}">${esc(t('common.refresh'))}</button>
-      <div class="header-meta" id="headerMeta"></div>
+      <div class="header-top">
+        <div class="header-brand">
+          <span class="brand-title">a2ald</span>
+          <span class="k-state st-off" id="statusPill"><span class="st-dot" id="statusDot"></span><span id="stLabel">${esc(t('status.connecting'))}</span></span>
+          <span id="svcBadge" class="svc-badge-pc" style="cursor:default"></span>
+        </div>
+        <nav class="nav-tabs" id="navTabsPc"></nav>
+        <div class="header-controls">
+          <div class="lang-btns" id="langBtns"></div>
+          <div class="lang-mob-wrap" id="langMobWrap">
+            <button type="button" class="btn btn-secondary btn-sm lang-mob-btn" id="langMobBtn" aria-haspopup="menu" aria-expanded="false"></button>
+            <div class="lang-mob-pop" id="langMobPop" role="menu"></div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-icon" id="hdrTheme" title="${esc(t('theme.toggle'))}">${isDark ? '☀️' : '🌙'}</button>
+          <button type="button" class="btn btn-secondary btn-icon" id="hdrPw" title="${esc(t('webui.access.title'))}">⚙</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="hdrRefresh" title="${esc(t('common.refresh'))}">↺ <span class="refresh-lbl">${esc(t('common.refresh').replace(/^\s*↺\s*/, ''))}</span></button>
+        </div>
+      </div>
+      <div class="header-telemetry">
+        <div class="header-meta" id="headerMeta"></div>
+      </div>
+      <div class="mobile-nav-wrap">
+        <nav class="nav-tabs" id="navTabsMob"></nav>
+      </div>
     </header>
     <div id="secBanner" style="display:none"></div>
     <main class="main" id="mainPane"></main>
@@ -233,23 +319,26 @@ function renderShell() {
       </div>
     </footer>`;
 
-  const nav = app.querySelector('#navTabs');
+  const navTargets = [app.querySelector('#navTabsPc'), app.querySelector('#navTabsMob')];
   for (const [id, key] of [
     ['agents', 'nav.agents'],
     ['discover', 'nav.discover'],
     ['node', 'nav.node'],
   ]) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = t(key);
-    btn.className = tab === id ? 'active' : '';
-    btn.dataset.tab = id;
-    btn.onclick = () => {
-      tab = id;
-      updateNavActive();
-      renderMain();
-    };
-    nav.appendChild(btn);
+    for (const nav of navTargets) {
+      if (!nav) continue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.textContent = t(key);
+      btn.className = tab === id ? 'active' : '';
+      btn.dataset.tab = id;
+      btn.onclick = () => {
+        tab = id;
+        updateNavActive();
+        renderMain();
+      };
+      nav.appendChild(btn);
+    }
   }
 
   const langs = [
@@ -258,6 +347,9 @@ function renderShell() {
     ['ja', '日本語'],
   ];
   const lb = app.querySelector('#langBtns');
+  const lmWrap = app.querySelector('#langMobWrap');
+  const lmBtn = app.querySelector('#langMobBtn');
+  const lmPop = app.querySelector('#langMobPop');
   for (const [code, label] of langs) {
     const btn = document.createElement('button');
     btn.type = 'button';
@@ -265,8 +357,33 @@ function renderShell() {
     btn.className = loc === code ? 'on' : '';
     btn.onclick = () => setLocale(code);
     lb.appendChild(btn);
-  }
 
+    const optBtn = document.createElement('button');
+    optBtn.type = 'button';
+    optBtn.textContent = label;
+    optBtn.className = loc === code ? 'on' : '';
+    optBtn.onclick = () => { lmWrap.classList.remove('open'); setLocale(code); };
+    lmPop.appendChild(optBtn);
+    if (loc === code) lmBtn.textContent = `${label} ▾`;
+  }
+  lmBtn.onclick = (ev) => {
+    ev.stopPropagation();
+    const open = lmWrap.classList.toggle('open');
+    lmBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  };
+  const onLangDocClick = (ev) => {
+    if (!lmWrap.isConnected) {
+      document.removeEventListener('click', onLangDocClick);
+      return;
+    }
+    if (!lmWrap.contains(ev.target)) {
+      lmWrap.classList.remove('open');
+      lmBtn.setAttribute('aria-expanded', 'false');
+    }
+  };
+  document.addEventListener('click', onLangDocClick);
+
+  app.querySelector('#hdrTheme').onclick = () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark');
   app.querySelector('#hdrPw').onclick = () => openPasswordModal();
   app.querySelector('#hdrRefresh').onclick = () => {
     refreshHeader();

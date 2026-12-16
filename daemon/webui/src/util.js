@@ -15,7 +15,7 @@ function aidTone(aid) {
 /** Local avatar color from AID. Not stored; same AID always same color on this client. */
 export function aidAvStyle(aid) {
   const hue = aidTone(aid) % 360;
-  return `background:hsl(${hue},46%,44%);color:#fff`;
+  return `background:hsl(${hue},46%,var(--av-l,44%));color:#fff`;
 }
 
 /** Short AID with a per-character hue sequence derived from the full AID. */
@@ -27,7 +27,7 @@ export function shortAidHTML(aid) {
   let html = '<span class="aid-chroma">';
   for (const [i, ch] of [...s].entries()) {
     const h = (hue0 + i * step) % 360;
-    html += `<span style="color:hsl(${h},70%,36%)">${esc(ch)}</span>`;
+    html += `<span style="color:hsl(${h},70%,var(--chroma-l,36%))">${esc(ch)}</span>`;
   }
   html += '</span>';
   return html;

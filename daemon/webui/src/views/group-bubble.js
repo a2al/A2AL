@@ -1,6 +1,7 @@
 import { esc, shortAid, shortAidHTML, aidAvStyle, colorizeAtShortAids, aliasOf, setAliasOf, nextUniqueDefaultAlias, base64ToUtf8 } from '../util.js';
 import { getLocale } from '../i18n.js';
 import { getToken } from '../api.js';
+import { QR_ICON_SVG, openQrModal } from '../qr.js';
 
 const POLL_MS = 1000;
 const PAGE = 50;
@@ -62,6 +63,7 @@ export function openGroupBubble(ctx, agent) {
   let removeBtn = null;
   let inviteBtn = null;
   let linkBtn = null;
+  let linkQrBtn = null;
   let leaveBtn = null;
   let listToggleEl = null;
   let winEl = null;
@@ -96,11 +98,13 @@ export function openGroupBubble(ctx, agent) {
           <button type="button" class="gb-list-toggle" id="gb-list-toggle" aria-controls="gb-list-scroll"></button>
           <div class="gb-chat-main">
             <div class="gb-chat-head" id="gb-chat-head" hidden>
+              <button type="button" class="btn btn-ghost btn-sm gb-mob-back" id="gb-mob-back" aria-label="${esc(t('gb.list_show'))}">‹</button>
               <div class="gb-chat-who" id="gb-head-who"></div>
               <button type="button" class="btn btn-ghost btn-sm" data-withdraw hidden>${esc(t('chat.withdraw'))}</button>
               <button type="button" class="btn btn-ghost btn-sm" data-remove hidden>${esc(t('chat.remove'))}</button>
               <button type="button" class="btn btn-ghost btn-sm" data-ginvite hidden>${esc(t('gb.invite_member'))}</button>
               <button type="button" class="btn btn-ghost btn-sm" data-glink hidden>${esc(t('gb.copy_link'))}</button>
+              <button type="button" class="btn btn-ghost btn-sm" data-glink-qr hidden title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>
               <button type="button" class="btn btn-ghost btn-sm" data-leave hidden>${esc(t('gb.leave'))}</button>
               <div class="gb-chat-sub" id="gb-chat-sub" hidden></div>
             </div>
@@ -150,8 +154,13 @@ export function openGroupBubble(ctx, agent) {
       removeBtn = modal.querySelector('[data-remove]');
       inviteBtn = modal.querySelector('[data-ginvite]');
       linkBtn = modal.querySelector('[data-glink]');
+      linkQrBtn = modal.querySelector('[data-glink-qr]');
       leaveBtn = modal.querySelector('[data-leave]');
       listToggleEl = modal.querySelector('#gb-list-toggle');
+      const mobBackBtn = modal.querySelector('#gb-mob-back');
+      if (mobBackBtn) {
+        mobBackBtn.onclick = () => { modal.querySelector('.gb')?.classList.remove('gb-mob-thread'); };
+      }
       bindWin(modal);
       paintWho();
       h.querySelector('.gb-who').addEventListener('click', onWhoClick);
@@ -176,6 +185,12 @@ export function openGroupBubble(ctx, agent) {
         paintHead();
       };
       linkBtn.onclick = () => copyGroupLink();
+      if (linkQrBtn) {
+        linkQrBtn.onclick = () => {
+          const link = groupLinkOf(groupId());
+          if (link) openQrModal(ctx, { title: t('qr.title.group_link'), subtitle: headMeta?.title || '', kind: 'group-link', value: link });
+        };
+      }
       leaveBtn.onclick = () => leaveGroup();
       composerEl.querySelector('[data-send]').onclick = () => sendText();
       composerEl.querySelector('[data-file]').onclick = () => fileEl.click();
@@ -781,12 +796,17 @@ export function openGroupBubble(ctx, agent) {
       <span class="gb-who-alias">${esc(name)}</span>
       <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.alias.set'))}">✏</button>
       <span class="aid-short">${shortAidHTML(viewAid)}</span>
-      <button type="button" class="btn btn-ghost btn-xs" data-copy title="${esc(t('common.copy'))}">⧉</button>`;
+      <button type="button" class="btn btn-ghost btn-xs" data-copy title="${esc(t('common.copy'))}">⧉</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-who-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>`;
   }
 
   function onWhoClick(ev) {
     if (ev.target.closest('[data-alias]')) {
       openAlias(viewAid);
+      return;
+    }
+    if (ev.target.closest('[data-who-qr]')) {
+      openQrModal(ctx, { title: t('qr.title.agent'), subtitle: whoName(), kind: 'aid', value: viewAid });
       return;
     }
     if (ev.target.closest('[data-copy]')) copyText(viewAid);
@@ -1042,6 +1062,9 @@ export function openGroupBubble(ctx, agent) {
     if (!opt.restore && isNarrow() && sel) {
       listPeek = false;
     }
+    if (!opt.restore && winEl) {
+      winEl.querySelector('.gb')?.classList.toggle('gb-mob-thread', !!sel);
+    }
     renderList();
     applyGeom();
     const g = ++gen;
@@ -1083,6 +1106,7 @@ export function openGroupBubble(ctx, agent) {
     removeBtn.hidden = true;
     inviteBtn.hidden = true;
     linkBtn.hidden = true;
+    if (linkQrBtn) linkQrBtn.hidden = true;
     leaveBtn.hidden = true;
     subEl.hidden = true;
     subEl.textContent = '';
@@ -1146,6 +1170,7 @@ export function openGroupBubble(ctx, agent) {
       leaveBtn.hidden = role === 'creator';
       inviteBtn.hidden = role !== 'creator' && role !== 'admin';
       linkBtn.hidden = !groupLinkOf(groupId());
+      if (linkQrBtn) linkQrBtn.hidden = linkBtn.hidden;
       composerEl.hidden = false;
       if (gInviteOn && !inviteBtn.hidden) {
         subEl.hidden = false;
@@ -1170,9 +1195,16 @@ export function openGroupBubble(ctx, agent) {
       <span class="gb-who-alias">${esc(name)}</span>
       <button type="button" class="btn btn-ghost btn-xs" data-peer-alias title="${esc(t('agent.alias.set'))}">✏</button>
       <span class="aid-short">${shortAidHTML(peer)}</span>
-      <button type="button" class="btn btn-ghost btn-xs" data-peer-copy title="${esc(t('common.copy'))}">⧉</button>`;
+      <button type="button" class="btn btn-ghost btn-xs" data-peer-copy title="${esc(t('common.copy'))}">⧉</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-peer-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>`;
     whoEl.querySelector('[data-peer-alias]').onclick = () => openAlias(peer);
     whoEl.querySelector('[data-peer-copy]').onclick = () => copyText(peer);
+    whoEl.querySelector('[data-peer-qr]').onclick = () => openQrModal(ctx, {
+      title: t('qr.title.peer'),
+      subtitle: name,
+      kind: 'aid',
+      value: peer,
+    });
     removeBtn.hidden = rel !== 'friends';
     const rec = localOut[peer];
     const st = recStatus(rec);
