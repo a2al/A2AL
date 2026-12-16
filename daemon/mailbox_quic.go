@@ -23,12 +23,15 @@ func (d *Daemon) sendMailboxQuic(ctx context.Context, conn quic.Connection, msgI
 
 	str, err := conn.OpenStreamSync(sendCtx)
 	if err != nil {
-		if d.connPool != nil {
+		if d.connPool != nil && isStreamDeadConnErr(ctx, conn, &errOpenStream{err}) {
 			d.connPool.evictUnheld(conn)
 		}
 		return fmt.Errorf("mailbox quic: open stream: %w", err)
 	}
 	defer str.Close()
+	if dl, ok := sendCtx.Deadline(); ok {
+		_ = str.SetDeadline(dl)
+	}
 
 	// Encode record.
 	recCBOR, err := protocol.EncodeSignedRecord(sr)
@@ -37,13 +40,18 @@ func (d *Daemon) sendMailboxQuic(ctx context.Context, conn quic.Connection, msgI
 	}
 
 	if err := protocol.WriteMailboxFrame(str, msgID, recCBOR); err != nil {
+		if d.connPool != nil && isStreamDeadConnErr(ctx, conn, err) {
+			d.connPool.evictUnheld(conn)
+		}
 		return fmt.Errorf("mailbox quic: write frame: %w", err)
 	}
 
 	// Wait for 1-byte ACK.
-	_ = str.SetDeadline(time.Now().Add(5 * time.Second))
 	ack := make([]byte, 1)
 	if _, err := io.ReadFull(str, ack); err != nil {
+		if d.connPool != nil && isStreamDeadConnErr(ctx, conn, err) {
+			d.connPool.evictUnheld(conn)
+		}
 		return fmt.Errorf("mailbox quic: ack: %w", err)
 	}
 	if ack[0] != 0x01 {

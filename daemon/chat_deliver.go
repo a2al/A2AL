@@ -5,7 +5,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -68,23 +67,42 @@ func (d *Daemon) chatDeliverReal(ctx context.Context, local, remote a2al.Address
 		res.Code = protocol.NormalizeEnvelopeCode(res.Code)
 		return res, nil
 	}
+	// Prefer an existing live outbound connection; otherwise borrow a live
+	// inbound connection whose dialer advertised BidirectionalStreams (0x09)
+	// before opening a new outbound QUIC connection.
+	hasOutbound := d.connPool != nil && d.connPool.getLive(local, remote) != nil
+	if !hasOutbound && d.inboundConns != nil {
+		if inConn := d.inboundConns.getLive(local, remote); inConn != nil {
+			res, connDead, err := sendEnvelopeOn(ctx, inConn, kind, body)
+			if err == nil {
+				return res, nil
+			}
+			if connDead {
+				// Three-no's: never retain, never Close, never write backoff.
+				d.inboundConns.delete(local, remote, inConn)
+			}
+			if ctx.Err() != nil {
+				if persist {
+					return d.chatPersist(ctx, local, remote, kind, body)
+				}
+				return EnvelopeResult{}, err
+			}
+		}
+	}
 	conn, dialErr := d.chatDial(ctx, local, remote)
 	if conn != nil {
-		res, err := sendEnvelopeOn(ctx, conn, kind, body)
+		res, connDead, err := sendEnvelopeOn(ctx, conn, kind, body)
 		if err == nil {
 			return res, nil
 		}
-		var oe *errOpenStream
-		drop := errors.As(err, &oe) && d.connPool != nil && (ctx.Err() == nil || conn.Context().Err() != nil)
-		if drop && d.connPool.evictUnheld(conn) && ctx.Err() == nil {
+		if connDead && d.connPool != nil && d.connPool.evictUnheld(conn) && ctx.Err() == nil {
 			conn2, err2 := d.chatDialRepair(ctx, local, remote)
 			if conn2 != nil {
-				res, err = sendEnvelopeOn(ctx, conn2, kind, body)
+				res, connDead2, err := sendEnvelopeOn(ctx, conn2, kind, body)
 				if err == nil {
 					return res, nil
 				}
-				var oe2 *errOpenStream
-				if errors.As(err, &oe2) && (ctx.Err() == nil || conn2.Context().Err() != nil) {
+				if connDead2 {
 					d.connPool.evictUnheld(conn2)
 				}
 			}
@@ -215,9 +233,24 @@ func (d *Daemon) chatFlush(ctx context.Context, local, remote a2al.Address) {
 	d.flushChatUnsent(ctx, local, remote, false)
 }
 
-// settleChatUnsent is the pathLive settler: only the live pooled conn, never acquire.
+func (d *Daemon) liveChatConn(local, remote a2al.Address) (quic.Connection, bool) {
+	if d.connPool != nil {
+		if conn := d.connPool.getLive(local, remote); conn != nil {
+			return conn, false
+		}
+	}
+	if d.inboundConns != nil {
+		if conn := d.inboundConns.getLive(local, remote); conn != nil {
+			return conn, true
+		}
+	}
+	return nil, false
+}
+
+// settleChatUnsent is the pathLive settler: only a live outbound or borrowable
+// inbound conn, never acquire.
 func (d *Daemon) settleChatUnsent(ctx context.Context, local, remote a2al.Address) {
-	if d.connPool == nil || d.connPool.getLive(local, remote) == nil {
+	if conn, _ := d.liveChatConn(local, remote); conn == nil {
 		return
 	}
 	d.flushChatUnsent(ctx, local, remote, true)
@@ -255,14 +288,19 @@ func (d *Daemon) sendChatUnsentLive(ctx context.Context, local, remote a2al.Addr
 	if d.chatDeliverHook != nil {
 		return d.chatDeliverHook(ctx, local, remote, chat.KindMsg, body, false)
 	}
-	if d.connPool == nil {
-		return EnvelopeResult{}, errEnvelopeUnavailable
-	}
-	conn := d.connPool.getLive(local, remote)
+	conn, isInbound := d.liveChatConn(local, remote)
 	if conn == nil {
 		return EnvelopeResult{}, errEnvelopeUnavailable
 	}
-	return sendEnvelopeOn(ctx, conn, chat.KindMsg, body)
+	res, connDead, err := sendEnvelopeOn(ctx, conn, chat.KindMsg, body)
+	if err != nil && connDead {
+		if isInbound {
+			d.inboundConns.delete(local, remote, conn)
+		} else if d.connPool != nil {
+			d.connPool.evictUnheld(conn)
+		}
+	}
+	return res, err
 }
 
 func (d *Daemon) chatDing(ctx context.Context, local, remote a2al.Address) {
@@ -279,5 +317,44 @@ func (d *Daemon) chatDing(ctx context.Context, local, remote a2al.Address) {
 	}
 	if res.Code == protocol.EnvelopeOK || res.Code == EnvelopePersisted || res.Code == protocol.EnvelopePending {
 		_ = st.TouchDing(remote)
+	}
+}
+
+// wakeUnsentChats enqueues background delivery for local active AIDs that have
+// unsent 1:1 messages queued for mutual peers. Called after a confirmed network
+// change (once node publish succeeds) and after outage recovery so queued
+// messages flush promptly without waiting for the next user action.
+func (d *Daemon) wakeUnsentChats() {
+	if d.chats == nil {
+		return
+	}
+	aids := make([]a2al.Address, 0, 4)
+	if d.nodeAddr != (a2al.Address{}) && d.aidHasHeartbeat(d.nodeAddr) {
+		aids = append(aids, d.nodeAddr)
+	}
+	if d.reg != nil {
+		d.regMu.RLock()
+		entries := d.reg.List()
+		d.regMu.RUnlock()
+		for _, e := range entries {
+			if e == nil || e.AID == d.nodeAddr || !d.aidHasHeartbeat(e.AID) {
+				continue
+			}
+			aids = append(aids, e.AID)
+		}
+	}
+	for _, local := range aids {
+		st := d.chats.peek(local)
+		if st == nil {
+			continue
+		}
+		for _, c := range st.Contacts() {
+			if c.State != chat.StateMutual {
+				continue
+			}
+			if len(st.Unsent(c.Peer)) > 0 {
+				d.enqueueChatWake(local, c.Peer, false)
+			}
+		}
 	}
 }

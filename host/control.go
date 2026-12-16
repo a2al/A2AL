@@ -24,8 +24,9 @@ package host
 //	0x04  AccessToken    dialer  → acceptor  UTF-8 join password (a2s1 keys; also skipped on Stream 0)
 //	0x05  AccessResult   acceptor → dialer   allowed (1B) + reason (optional UTF-8); a2s1
 //	0x06  ServiceStream  acceptor → dialer   empty: peer accepts a2s1 on service streams
-//	0x07  KeysDone       dialer  → acceptor  a2s1: no more keys; remainder is business bytes
-//	0x08  EnvelopeStream acceptor → dialer   empty: peer accepts a2en envelope RPC
+//	0x07  KeysDone             dialer  → acceptor  a2s1: no more keys; remainder is business bytes
+//	0x08  EnvelopeStream       acceptor → dialer   empty: peer accepts a2en envelope RPC
+//	0x09  BidirectionalStreams dialer  → acceptor  empty: dialer accepts reverse whitelisted protocol streams
 //
 // Unknown message types are skipped by consuming the declared length, ensuring
 // forward compatibility without a new magic number.
@@ -50,8 +51,9 @@ const (
 	ctrlMsgAccessToken    uint8 = 0x04 // dialer → acceptor (a2s1 key)
 	ctrlMsgAccessResult   uint8 = 0x05 // acceptor → dialer (a2s1 result)
 	ctrlMsgServiceStream  uint8 = 0x06 // acceptor → dialer (Stream 0 capability)
-	ctrlMsgKeysDone       uint8 = 0x07 // dialer → acceptor (a2s1 keys finished)
-	ctrlMsgEnvelopeStream uint8 = 0x08 // acceptor → dialer (a2en capability)
+	ctrlMsgKeysDone             uint8 = 0x07 // dialer → acceptor (a2s1 keys finished)
+	ctrlMsgEnvelopeStream       uint8 = 0x08 // acceptor → dialer (a2en capability)
+	ctrlMsgBidirectionalStreams uint8 = 0x09 // dialer → acceptor (reverse whitelisted stream capability)
 
 	maxAccessToken = 256
 
@@ -98,13 +100,18 @@ func readCtrlMsg(r io.Reader) (msgType uint8, payload []byte, err error) {
 
 // sendDialerMsgs writes the dialer's control messages then closes the write direction.
 // heldSeq is the highest topic record seq the dialer holds for targetAID (0 if unknown).
-func sendDialerMsgs(w io.WriteCloser, targetAID a2al.Address, heldSeq uint64) error {
+// bidirectional advertises ctrlMsgBidirectionalStreams when the dialer runs a reverse
+// stream accept loop on outbound connections.
+func sendDialerMsgs(w io.WriteCloser, targetAID a2al.Address, heldSeq uint64, bidirectional bool) error {
 	// AgentInfoHint: target_aid (21 B) || max_held_seq (8 B big-endian)
 	var hint [29]byte
 	copy(hint[:21], targetAID[:])
 	binary.BigEndian.PutUint64(hint[21:], heldSeq)
 	if err := writeCtrlMsg(w, ctrlMsgAgentInfoHint, hint[:]); err != nil {
 		return err
+	}
+	if bidirectional {
+		_ = writeCtrlMsg(w, ctrlMsgBidirectionalStreams, nil)
 	}
 	return w.Close() // FIN: no more dialer messages
 }
@@ -141,15 +148,16 @@ func sendAcceptorMsgs(w io.WriteCloser, remoteAddr net.Addr, localRecs []protoco
 }
 
 // readDialerMsgs drains the dialer's control messages until FIN.
-// Returns the max held_seq from an AgentInfoHint message (0 if none received).
-func readDialerMsgs(r io.Reader) (heldSeq uint64, accessToken string, err error) {
+// Returns the max held_seq from an AgentInfoHint message (0 if none received),
+// optional legacy accessToken, and whether the dialer advertised BidirectionalStreams.
+func readDialerMsgs(r io.Reader) (heldSeq uint64, accessToken string, bidirectional bool, err error) {
 	for {
 		msgType, payload, rerr := readCtrlMsg(r)
 		if rerr == io.EOF {
-			return heldSeq, accessToken, nil
+			return heldSeq, accessToken, bidirectional, nil
 		}
 		if rerr != nil {
-			return heldSeq, accessToken, rerr
+			return heldSeq, accessToken, bidirectional, rerr
 		}
 		switch msgType {
 		case ctrlMsgAgentInfoHint:
@@ -160,6 +168,8 @@ func readDialerMsgs(r io.Reader) (heldSeq uint64, accessToken string, err error)
 			if len(payload) > 0 && len(payload) <= maxAccessToken {
 				accessToken = string(payload)
 			}
+		case ctrlMsgBidirectionalStreams:
+			bidirectional = true
 		}
 		// Unknown types: payload already consumed; skip silently.
 	}

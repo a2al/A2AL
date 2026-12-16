@@ -258,3 +258,42 @@ func TestICESessionHostOnlyLoopback(t *testing.T) {
 		t.Fatalf("got %q want %q", buf[:n], payload)
 	}
 }
+
+func TestICESession_ClosedAgentStatsGuarded(t *testing.T) {
+	ag, err := ice.NewAgent(&ice.AgentConfig{
+		NetworkTypes: []ice.NetworkType{ice.NetworkTypeUDP4},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess := &iceSession{agent: ag}
+	sess.closeAgent()
+
+	if !sess.agentClosed.Load() {
+		t.Fatal("expected agentClosed=true after closeAgent")
+	}
+	if stats := sess.candidatePairsStats(); stats != nil {
+		t.Fatalf("expected nil candidatePairsStats on closed agent, got %v", stats)
+	}
+	if stats := sess.localCandidatesStats(); stats != nil {
+		t.Fatalf("expected nil localCandidatesStats on closed agent, got %v", stats)
+	}
+	if stats := sess.remoteCandidatesStats(); stats != nil {
+		t.Fatalf("expected nil remoteCandidatesStats on closed agent, got %v", stats)
+	}
+	if pair, err := sess.selectedCandidatePair(); pair != nil || err != nil {
+		t.Fatalf("expected (nil, nil) selectedCandidatePair on closed agent, got (%v, %v)", pair, err)
+	}
+	if sess.checklistExhausted() {
+		t.Fatal("closed agent must not report checklistExhausted")
+	}
+	if sess.shouldDeferICEFastFail(time.Second, false) {
+		t.Fatal("closed agent must not defer fast-fail")
+	}
+	if cands := sess.salvageableRemoteCandidates(); cands != nil {
+		t.Fatalf("expected nil salvageableRemoteCandidates on closed agent, got %v", cands)
+	}
+	if sess.isRelayedCandidate() || sess.isDirectCandidate() {
+		t.Fatal("closed agent must report false for relayed/direct")
+	}
+}

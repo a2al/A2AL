@@ -158,13 +158,44 @@ func (s *iceSession) CloseSignaling() {
 	_ = ws.Close(websocket.StatusNormalClosure, "")
 }
 
+// candidatePairsStats returns the current ICE candidate pair stats, or nil if
+// the session or its underlying pion agent has already been closed.
+func (s *iceSession) candidatePairsStats() []ice.CandidatePairStats {
+	if s == nil || s.agent == nil || s.agentClosed.Load() {
+		return nil
+	}
+	return s.agent.GetCandidatePairsStats()
+}
+
+// localCandidatesStats returns the local ICE candidate stats, or nil if closed.
+func (s *iceSession) localCandidatesStats() []ice.CandidateStats {
+	if s == nil || s.agent == nil || s.agentClosed.Load() {
+		return nil
+	}
+	return s.agent.GetLocalCandidatesStats()
+}
+
+// remoteCandidatesStats returns the remote ICE candidate stats, or nil if closed.
+func (s *iceSession) remoteCandidatesStats() []ice.CandidateStats {
+	if s == nil || s.agent == nil || s.agentClosed.Load() {
+		return nil
+	}
+	return s.agent.GetRemoteCandidatesStats()
+}
+
+// selectedCandidatePair returns the selected ICE candidate pair, or (nil, nil)
+// if the session or its underlying pion agent has already been closed.
+func (s *iceSession) selectedCandidatePair() (*ice.CandidatePair, error) {
+	if s == nil || s.agent == nil || s.agentClosed.Load() {
+		return nil, nil
+	}
+	return s.agent.GetSelectedCandidatePair()
+}
+
 // isRelayedCandidate reports whether the selected ICE candidate pair uses a
 // TURN relay on either the local or remote side.
 func (s *iceSession) isRelayedCandidate() bool {
-	if s.agent == nil {
-		return false
-	}
-	pair, err := s.agent.GetSelectedCandidatePair()
+	pair, err := s.selectedCandidatePair()
 	if err != nil || pair == nil {
 		return false
 	}
@@ -180,10 +211,7 @@ func (s *iceSession) isRelayedCandidate() bool {
 // tryEphemeral). Note: srflx still traverses NAT; "direct" means no ongoing
 // hole-punch maintenance is needed, not that the path is NAT-free.
 func (s *iceSession) isDirectCandidate() bool {
-	if s.agent == nil {
-		return false
-	}
-	pair, err := s.agent.GetSelectedCandidatePair()
+	pair, err := s.selectedCandidatePair()
 	if err != nil || pair == nil {
 		return false
 	}
@@ -629,11 +657,11 @@ const eocFallbackGrace = 5 * time.Second
 // backoff run sooner) instead of idling.
 var errChecklistExhausted = errors.New("a2al/host: ice checklist exhausted, no viable candidate pair")
 
-// checklistExhausted reports whether agent has gathered at least one
+// checklistExhausted reports whether the session has gathered at least one
 // candidate pair and every pair has definitively reached CandidatePairStateFailed.
-// An empty checklist (still gathering, or no candidates at all) is not exhausted.
-func checklistExhausted(agent *ice.Agent) bool {
-	return allPairsFailed(agent.GetCandidatePairsStats())
+// An empty checklist (still gathering, closed agent, or no candidates) is not exhausted.
+func (s *iceSession) checklistExhausted() bool {
+	return allPairsFailed(s.candidatePairsStats())
 }
 
 func allPairsFailed(stats []ice.CandidatePairStats) bool {
@@ -648,13 +676,13 @@ func allPairsFailed(stats []ice.CandidatePairStats) bool {
 	return true
 }
 
-func candidateStatsByID(agent *ice.Agent) map[string]ice.CandidateStats {
+func (s *iceSession) candidateStatsByID() map[string]ice.CandidateStats {
 	byID := make(map[string]ice.CandidateStats)
-	for _, s := range agent.GetLocalCandidatesStats() {
-		byID[s.ID] = s
+	for _, st := range s.localCandidatesStats() {
+		byID[st.ID] = st
 	}
-	for _, s := range agent.GetRemoteCandidatesStats() {
-		byID[s.ID] = s
+	for _, st := range s.remoteCandidatesStats() {
+		byID[st.ID] = st
 	}
 	return byID
 }
@@ -738,12 +766,12 @@ func hasUnpairedIPv6HostCandidate(stats []ice.CandidatePairStats, byID map[strin
 // candidates. Deferral is capped by eocFallbackGrace (like the plain
 // checklist-exhausted wait it augments) so a genuinely dead v6 path cannot
 // reintroduce the idle wait completeICESession's fast-fail exists to avoid.
-func shouldDeferICEFastFail(agent *ice.Agent, elapsed time.Duration, remoteGatherDone bool) bool {
-	if agent == nil || elapsed > eocFallbackGrace {
+func (s *iceSession) shouldDeferICEFastFail(elapsed time.Duration, remoteGatherDone bool) bool {
+	if s == nil || s.agent == nil || s.agentClosed.Load() || elapsed > eocFallbackGrace {
 		return false
 	}
-	stats := agent.GetCandidatePairsStats()
-	byID := candidateStatsByID(agent)
+	stats := s.candidatePairsStats()
+	byID := s.candidateStatsByID()
 	if !v4PairsExhausted(stats, byID) {
 		return false
 	}
@@ -759,14 +787,14 @@ func shouldDeferICEFastFail(agent *ice.Agent, elapsed time.Duration, remoteGathe
 // salvageableRemoteCandidates returns remote peer-reflexive candidates from
 // succeeded checklist pairs. Only pairs that completed a successful connectivity
 // check are returned — InProgress/Failed observations are excluded.
-func salvageableRemoteCandidates(agent *ice.Agent) []ice.Candidate {
-	if agent == nil {
+func (s *iceSession) salvageableRemoteCandidates() []ice.Candidate {
+	if s == nil || s.agent == nil || s.agentClosed.Load() {
 		return nil
 	}
-	byID := candidateStatsByID(agent)
+	byID := s.candidateStatsByID()
 	seen := make(map[string]struct{})
 	var out []ice.Candidate
-	for _, ps := range agent.GetCandidatePairsStats() {
+	for _, ps := range s.candidatePairsStats() {
 		if ps.State != ice.CandidatePairStateSucceeded {
 			continue
 		}
@@ -817,10 +845,13 @@ func completeICESession(ctx context.Context, sess *iceSession, controlling bool,
 			case <-dialCtx.Done():
 				return
 			case <-t.C:
-				if shouldDeferICEFastFail(sess.agent, time.Since(start), sess.remoteGatherDone()) {
+				if sess.agentClosed.Load() {
+					return
+				}
+				if sess.shouldDeferICEFastFail(time.Since(start), sess.remoteGatherDone()) {
 					continue
 				}
-				if !checklistExhausted(sess.agent) {
+				if !sess.checklistExhausted() {
 					continue
 				}
 				if sess.remoteGatherDone() || time.Since(start) > eocFallbackGrace {
@@ -840,7 +871,7 @@ func completeICESession(ctx context.Context, sess *iceSession, controlling bool,
 	dialCancel()
 	<-pollDone
 
-	if err != nil && ctx.Err() == nil && checklistExhausted(sess.agent) {
+	if err != nil && ctx.Err() == nil && sess.checklistExhausted() {
 		return errChecklistExhausted
 	}
 	return err

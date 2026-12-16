@@ -143,10 +143,10 @@ func (s *iceSession) pruneUnselected() {
 	s.pruneDone = true
 	s.pruneMu.Unlock()
 
-	if icePruneDisabled.Load() || s.agentClosed.Load() || !s.iceConnected.Load() {
+	if icePruneDisabled.Load() || !s.iceConnected.Load() {
 		return
 	}
-	pair, err := s.agent.GetSelectedCandidatePair()
+	pair, err := s.selectedCandidatePair()
 	if err != nil || pair == nil {
 		return
 	}

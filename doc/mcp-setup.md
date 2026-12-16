@@ -252,7 +252,7 @@ Not on the same data directory — each process takes an exclusive lock. That is
 
 **Q: How do I join only my own nodes, or only this machine?**
 
-Set `bootstrap` (flag or `config.toml`) to your seeds. A non-empty list **skips public DNS and beacon**. Loopback seeds (`127.0.0.1:<listen>`) keep coordination on this machine. Use a fresh data directory for a private cluster — an old `peers.cache` may still dial public neighbours. Isolated/air-gapped networks use the same pattern: first node can run standalone, others `-bootstrap` it.
+Set `bootstrap` (flag or `config.toml`) to your seeds. A non-empty list **skips public DNS and auxiliary bootstrap**. Loopback seeds (`127.0.0.1:<listen>`) keep coordination on this machine. Use a fresh data directory for a private cluster — an old `peers.cache` may still dial public neighbours. Isolated/air-gapped networks use the same pattern: first node can run standalone, others `-bootstrap` it.
 
 **Q: How do I keep the same identity when I install a service?**
 

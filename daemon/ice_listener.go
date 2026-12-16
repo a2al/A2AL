@@ -135,7 +135,9 @@ func (s *signalSlotState) flush() {
 				// Restore the flag so the next flush retries.
 				s.d.pendingSignalRepublish.Store(true)
 				s.d.log.Debug("signal-ready republish", "err", err)
+				return
 			}
+			s.d.republishRegisteredAgents(ctx)
 		}()
 	}
 }
@@ -146,6 +148,21 @@ func (s *signalSlotState) flush() {
 // proxy idle timeouts (typically 90 s). 45 s satisfies both constraints with
 // comfortable margin and reduces ping frequency vs the original 30 s spec.
 const iceKeepaliveInterval = 45 * time.Second
+
+// iceNetChangePingTimeout caps the WebSocket Ping sent to each /signal session
+// right after a confirmed network change. Live connections respond in <100 ms
+// without dropping; half-open TCP sockets fail within 5 s and enter quick retry.
+const iceNetChangePingTimeout = 5 * time.Second
+
+func (d *Daemon) triggerICESignalPing() {
+	if d.iceNetChangePing == nil {
+		return
+	}
+	select {
+	case d.iceNetChangePing <- struct{}{}:
+	default:
+	}
+}
 
 // incomingDedup tracks active ICE rooms across all signal hubs.
 // When multiple hubs simultaneously deliver incoming for the same room,
@@ -188,10 +205,13 @@ func (d *Daemon) runICEListener(ctx context.Context) {
 	seen := newIncomingDedup()
 	state := newSignalSlotState(d)
 
-	// Per-slot notify channels; broadcast goroutine fans out from d.iceRegNotify.
+	// Per-slot notify and netchange-ping channels; broadcast goroutine fans out
+	// from d.iceRegNotify and d.iceNetChangePing.
 	notifyChs := make([]chan struct{}, signalSlots)
+	pingChs := make([]chan struct{}, signalSlots)
 	for i := range notifyChs {
 		notifyChs[i] = make(chan struct{}, 1)
+		pingChs[i] = make(chan struct{}, 1)
 	}
 	go func() {
 		for {
@@ -205,6 +225,13 @@ func (d *Daemon) runICEListener(ctx context.Context) {
 					default:
 					}
 				}
+			case <-d.iceNetChangePing:
+				for _, ch := range pingChs {
+					select {
+					case ch <- struct{}{}:
+					default:
+					}
+				}
 			}
 		}
 	}()
@@ -213,9 +240,10 @@ func (d *Daemon) runICEListener(ctx context.Context) {
 	for i := 0; i < signalSlots; i++ {
 		wg.Add(1)
 		notify := notifyChs[i]
+		netPing := pingChs[i]
 		go func() {
 			defer wg.Done()
-			d.runSignalSlot(ctx, state, seen, notify)
+			d.runSignalSlot(ctx, state, seen, notify, netPing)
 		}()
 	}
 	wg.Wait()
@@ -223,14 +251,14 @@ func (d *Daemon) runICEListener(ctx context.Context) {
 
 // runSignalSlot is one connection slot in the signal pool. It repeatedly picks
 // an available hub candidate and calls runSignalURL until the context is done.
-func (d *Daemon) runSignalSlot(ctx context.Context, state *signalSlotState, seen *incomingDedup, notify <-chan struct{}) {
+func (d *Daemon) runSignalSlot(ctx context.Context, state *signalSlotState, seen *incomingDedup, notify, netPing <-chan struct{}) {
 	for ctx.Err() == nil {
 		url := state.pick(d.h.EffectiveICESignalURLs())
 		if url == "" {
 			d.sleepICE(ctx, 5*time.Second)
 			continue
 		}
-		d.runSignalURL(ctx, url, state, seen, notify)
+		d.runSignalURL(ctx, url, state, seen, notify, netPing)
 	}
 }
 
@@ -239,7 +267,7 @@ func (d *Daemon) runSignalSlot(ctx context.Context, state *signalSlotState, seen
 // If the hub never connects within signalNeverRetries attempts it is cooled down;
 // if it loses an established connection the slot tries signalQuickRetries times
 // before releasing the URL and returning (slot picks a new one).
-func (d *Daemon) runSignalURL(ctx context.Context, url string, state *signalSlotState, seen *incomingDedup, notify <-chan struct{}) {
+func (d *Daemon) runSignalURL(ctx context.Context, url string, state *signalSlotState, seen *incomingDedup, notify, netPing <-chan struct{}) {
 	// release covers all exit paths; markCooldown also clears the claim so the
 	// extra delete on already-absent map keys is harmless (idempotent).
 	defer state.release(url)
@@ -274,7 +302,7 @@ func (d *Daemon) runSignalURL(ctx context.Context, url string, state *signalSlot
 		}
 		fails = 0
 
-		d.runHubSession(ctx, conn, url, seen, notify)
+		d.runHubSession(ctx, conn, url, seen, notify, netPing)
 		// Disconnected; loop to reconnect.
 	}
 }
@@ -301,7 +329,7 @@ func (d *Daemon) connectHub(ctx context.Context, base string) (*websocket.Conn, 
 
 // runHubSession runs the keepalive loop for an established hub connection.
 // It returns when the connection is lost or ctx is cancelled.
-func (d *Daemon) runHubSession(ctx context.Context, conn *websocket.Conn, base string, seen *incomingDedup, notify <-chan struct{}) {
+func (d *Daemon) runHubSession(ctx context.Context, conn *websocket.Conn, base string, seen *incomingDedup, notify, netPing <-chan struct{}) {
 	readErr := make(chan error, 1)
 	go func() { readErr <- d.readICELoopFor(ctx, conn, base, seen) }()
 
@@ -341,6 +369,28 @@ func (d *Daemon) runHubSession(ctx context.Context, conn *websocket.Conn, base s
 				return
 			}
 		case <-notify:
+			if err := d.sendICERegs(ctx, conn); err != nil {
+				_ = conn.CloseNow()
+				<-readErr
+				return
+			}
+		case <-netPing:
+			// Network changed: probe end-to-end liveness first so a live session
+			// survives non-destructive NIC jitter while a half-open TCP socket
+			// fails within iceNetChangePingTimeout and enters quick retry.
+			pctx, pcancel := context.WithTimeout(ctx, iceNetChangePingTimeout)
+			pingErr := conn.Ping(pctx)
+			pcancel()
+			if pingErr != nil {
+				_ = conn.CloseNow()
+				if ctx.Err() != nil {
+					<-readErr
+					return
+				}
+				d.log.Debug("ice netchange ping", "base", base, "err", pingErr)
+				<-readErr
+				return
+			}
 			if err := d.sendICERegs(ctx, conn); err != nil {
 				_ = conn.CloseNow()
 				<-readErr

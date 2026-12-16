@@ -991,14 +991,21 @@ func (d *Daemon) execResolve(ctx context.Context, aidStr string) (map[string]any
 			return nil, errResolve
 		}
 	}
-	return map[string]any{
+	out := map[string]any{
 		"address":   er.Address.String(),
 		"endpoints": er.Endpoints,
 		"nat_type":  er.NatType,
 		"timestamp": er.Timestamp,
 		"seq":       er.Seq,
 		"ttl":       er.TTL,
-	}, nil
+	}
+	if er.Signal != "" {
+		out["signal"] = er.Signal
+	}
+	if len(er.Signals) > 0 {
+		out["signals"] = er.Signals
+	}
+	return out, nil
 }
 
 type connectResult struct {
@@ -1159,7 +1166,7 @@ func endpointFresh(er *protocol.EndpointRecord) bool {
 	return age <= maxAge && expiry > time.Now().Unix()
 }
 
-// refreshMailbox pulls mailbox records for aid out of the DHT (with beacon
+// refreshMailbox pulls mailbox records for aid out of the DHT (with auxiliary
 // fallback) and files the new ones in the local store, emitting one
 // mailbox.received per batch of unclaimed arrivals.
 //
@@ -1171,7 +1178,7 @@ func (d *Daemon) refreshMailbox(ctx context.Context, aid a2al.Address) (newCount
 		return 0, err
 	}
 
-	// Beacon fallback: supplement when DHT returned nothing.
+	// Auxiliary fallback: supplement when DHT returned nothing.
 	if d.beacon != nil && len(recs) == 0 {
 		if beaconRecs, _ := d.beacon.FindRecords(ctx, a2al.NodeIDFromAddress(aid), protocol.RecTypeMailbox); len(beaconRecs) > 0 {
 			now2 := time.Now()

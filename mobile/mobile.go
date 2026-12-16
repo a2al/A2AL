@@ -19,7 +19,8 @@ import (
 )
 
 var (
-	mu      sync.Mutex
+	mu       sync.Mutex
+	active   *daemon.Daemon
 	cancelFn context.CancelFunc
 	apiAddr  string
 )
@@ -38,11 +39,19 @@ func Start(dataDir string) error {
 	if err != nil {
 		return err
 	}
+	active = d
 	apiAddr = d.APIAddr()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancelFn = cancel
 	go func() {
 		_ = d.Run(ctx, false)
+		mu.Lock()
+		if active == d {
+			active = nil
+			cancelFn = nil
+			apiAddr = ""
+		}
+		mu.Unlock()
 	}()
 	return nil
 }
@@ -55,7 +64,20 @@ func Stop() {
 	if cancelFn != nil {
 		cancelFn()
 		cancelFn = nil
+		active = nil
 		apiAddr = ""
+	}
+}
+
+// NotifyNetworkChanged notifies the running daemon that the mobile OS reported
+// a network change (e.g. Android ConnectivityManager.NetworkCallback or iOS
+// NWPathMonitor). Safe to call before Start or after Stop (no-op).
+func NotifyNetworkChanged() {
+	mu.Lock()
+	d := active
+	mu.Unlock()
+	if d != nil {
+		d.TriggerNetworkChange()
 	}
 }
 

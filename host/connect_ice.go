@@ -72,10 +72,10 @@ func hasTURNURLs(urls []*stun.URI) bool {
 // trickle candidates from a completed ICE session and writes them into the
 // peerICECache for future dial acceleration.
 func (h *Host) recordICESession(remote a2al.Address, sess *iceSession) {
-	if sess == nil || sess.agent == nil {
+	if sess == nil {
 		return
 	}
-	pair, err := sess.agent.GetSelectedCandidatePair()
+	pair, err := sess.selectedCandidatePair()
 	if err != nil || pair == nil {
 		return
 	}
@@ -86,10 +86,10 @@ func (h *Host) recordICESession(remote a2al.Address, sess *iceSession) {
 // checklist pairs after a failed session so the next dial to the same peer
 // can inject known-good hints without repeating full discovery.
 func (h *Host) salvageICESession(remote a2al.Address, sess *iceSession) {
-	if sess == nil || sess.agent == nil || remote == (a2al.Address{}) {
+	if sess == nil || remote == (a2al.Address{}) {
 		return
 	}
-	cands := salvageableRemoteCandidates(sess.agent)
+	cands := sess.salvageableRemoteCandidates()
 	if len(cands) == 0 {
 		return
 	}

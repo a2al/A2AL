@@ -140,7 +140,7 @@ Note its IP address, e.g. `192.168.1.10`.
 a2ald --bootstrap 192.168.1.10:4121 --data-dir /var/lib/a2al/node-b
 ```
 
-`--bootstrap` with a non-empty list skips public DNS and beacons entirely.
+`--bootstrap` with a non-empty list skips public DNS and auxiliary bootstrap entirely.
 Use a fresh `--data-dir` so old `peers.cache` does not dial public nodes.
 
 **Running two nodes on the same machine** (for testing):

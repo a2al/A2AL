@@ -6,6 +6,8 @@ package daemon
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"time"
 
 	"github.com/a2al/a2al"
@@ -81,14 +83,18 @@ func (d *Daemon) SendEnvelope(ctx context.Context, local, remote a2al.Address, k
 	}
 	d.touchHeartbeat(local)
 
-	if conn := d.liveEnvelopeConn(local, remote); conn != nil {
-		res, err := sendEnvelopeOn(ctx, conn, kind, body)
+	if conn, isInbound := d.liveEnvelopeConn(local, remote); conn != nil {
+		res, connDead, err := sendEnvelopeOn(ctx, conn, kind, body)
 		if err == nil {
 			return res, nil
 		}
-		var oe *errOpenStream
-		if errors.As(err, &oe) && d.connPool != nil && (ctx.Err() == nil || conn.Context().Err() != nil) {
-			d.connPool.evictUnheld(conn)
+		if connDead {
+			if isInbound {
+				// Borrowed inbound conn: drop index entry only; never Close or write backoff.
+				d.inboundConns.delete(local, remote, conn)
+			} else if d.connPool != nil {
+				d.connPool.evictUnheld(conn)
+			}
 		}
 	}
 	if persist {
@@ -100,43 +106,101 @@ func (d *Daemon) SendEnvelope(ctx context.Context, local, remote a2al.Address, k
 	return EnvelopeResult{}, errEnvelopeUnavailable
 }
 
-func (d *Daemon) liveEnvelopeConn(local, remote a2al.Address) quic.Connection {
-	if d.connPool == nil || d.h == nil {
-		return nil
+func (d *Daemon) liveEnvelopeConn(local, remote a2al.Address) (quic.Connection, bool) {
+	if d.connPool != nil && d.h != nil {
+		if conn := d.connPool.getLive(local, remote); conn != nil && d.h.PeerEnvelopeStream(conn) {
+			return conn, false
+		}
 	}
-	conn := d.connPool.getLive(local, remote)
-	if conn == nil || !d.h.PeerEnvelopeStream(conn) {
-		return nil
+	if d.inboundConns != nil {
+		if conn := d.inboundConns.getLive(local, remote); conn != nil {
+			return conn, true
+		}
 	}
-	return conn
+	return nil, false
 }
 
-func sendEnvelopeOn(ctx context.Context, conn quic.Connection, kind string, body []byte) (EnvelopeResult, error) {
-	sendCtx := ctx
-	cancel := func() {}
-	if _, ok := ctx.Deadline(); !ok {
-		sendCtx, cancel = context.WithTimeout(ctx, envelopeRPCTimeout)
+// isStreamDeadConnErr reports whether a stream-level error indicates the
+// underlying pooled QUIC connection is unusable (half-dead path or closed
+// transport) and should be evicted.
+//
+// It strictly excludes:
+//   - outerCtx cancellation/deadline while conn is still live (caller aborted);
+//   - io.EOF / io.ErrUnexpectedEOF (peer cleanly closed the stream, e.g. old
+//     peer rejecting an unknown stream magic or non-member group sync);
+//   - *quic.StreamError (peer reset/stop-sent the stream, proving liveness).
+func isStreamDeadConnErr(outerCtx context.Context, conn quic.Connection, err error) bool {
+	if err == nil {
+		return false
 	}
+	if conn != nil && conn.Context().Err() != nil {
+		return true
+	}
+	if outerCtx != nil && outerCtx.Err() != nil {
+		return false
+	}
+	var oe *errOpenStream
+	if errors.As(err, &oe) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return false
+	}
+	var se *quic.StreamError
+	if errors.As(err, &se) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var te *quic.TransportError
+	if errors.As(err, &te) {
+		return true
+	}
+	var ae *quic.ApplicationError
+	if errors.As(err, &ae) {
+		return true
+	}
+	var ie *quic.IdleTimeoutError
+	if errors.As(err, &ie) {
+		return true
+	}
+	var hte *quic.HandshakeTimeoutError
+	if errors.As(err, &hte) {
+		return true
+	}
+	return false
+}
+
+func sendEnvelopeOn(ctx context.Context, conn quic.Connection, kind string, body []byte) (EnvelopeResult, bool, error) {
+	// Always cap an individual envelope RPC to envelopeRPCTimeout (matching
+	// acceptEnvelope on the receiver). An earlier deadline on ctx still wins.
+	sendCtx, cancel := context.WithTimeout(ctx, envelopeRPCTimeout)
 	defer cancel()
 
 	str, err := openLimited(sendCtx, conn, func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
 		return c.OpenStreamSync(ctx)
 	})
 	if err != nil {
-		return EnvelopeResult{}, &errOpenStream{err}
+		openErr := &errOpenStream{err}
+		return EnvelopeResult{}, isStreamDeadConnErr(ctx, conn, openErr), openErr
 	}
 	defer str.Close()
 	if dl, ok := sendCtx.Deadline(); ok {
 		_ = str.SetDeadline(dl)
 	}
 	if err := protocol.WriteEnvelopeFrame(str, kind, body); err != nil {
-		return EnvelopeResult{}, err
+		return EnvelopeResult{}, isStreamDeadConnErr(ctx, conn, err), err
 	}
 	code, extra, err := protocol.ReadEnvelopeResult(str)
 	if err != nil {
-		return EnvelopeResult{}, err
+		return EnvelopeResult{}, isStreamDeadConnErr(ctx, conn, err), err
 	}
-	return EnvelopeResult{Code: code, Extra: extra}, nil
+	return EnvelopeResult{Code: code, Extra: extra}, false, nil
 }
 
 func (d *Daemon) acceptEnvelope(ac *host.AgentConn, str quic.Stream) {

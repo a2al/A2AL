@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/host"
 	"github.com/a2al/a2al/protocol"
 	"github.com/quic-go/quic-go"
@@ -248,6 +249,12 @@ func (d *Daemon) serveResolvedGatewayConn(ctx context.Context, ac *host.AgentCon
 	}
 
 	defer ac.CloseWithError(0, "gateway closed")
+	if d.inboundConns != nil && d.h != nil && d.h.PeerBidirectional(ac.Connection) &&
+		ac.Remote != (a2al.Address{}) && d.inboundSNIMatchesLocal(ac) {
+		d.inboundConns.put(ac.Local, ac.Remote, ac.Connection)
+		defer d.inboundConns.delete(ac.Local, ac.Remote, ac.Connection)
+		d.notePathLive(ac.Local, ac.Remote)
+	}
 	var streamCount atomic.Int64
 	for {
 		str, err := ac.AcceptStream(ctx)
@@ -295,6 +302,88 @@ func (d *Daemon) initStreamTable() {
 func (d *Daemon) streamHandler(magic string) inboundMagicHandler {
 	d.streamOnce.Do(d.initStreamTable)
 	return d.streamByMagic[magic]
+}
+
+// reverseAllowedMagics is the strict protocol-stream whitelist accepted by a
+// dialer on reverse streams opened by the acceptor over an outbound connection.
+// Service streams (a2s1) and bare HTTP/TCP payloads are permanently excluded:
+// reverse borrowing never exposes service_tcp.
+var reverseAllowedMagics = map[string]bool{
+	protocol.MagicEnvelope: true,
+}
+
+// inboundSNIMatchesLocal verifies that the TLS certificate identity presented
+// during handshake matches the resolved ac.Local AID before registering the
+// connection for reverse borrowing.
+func (d *Daemon) inboundSNIMatchesLocal(ac *host.AgentConn) bool {
+	sni := ac.Connection.ConnectionState().TLS.ServerName
+	if sni == "" {
+		return ac.Local == d.nodeAddr
+	}
+	sniAddr, err := a2al.ParseAddress(sni)
+	if err != nil {
+		// Non-AID or camouflaged SNI caused the server to present fallbackCert (nodeAddr).
+		return ac.Local == d.nodeAddr
+	}
+	return sniAddr == ac.Local
+}
+
+// serveDialerReverseConn accepts reverse protocol streams opened by the
+// acceptor on an outbound connection owned by modeAConnPool.
+// It enforces reverseAllowedMagics (never touching service_tcp), refreshes the
+// dialer's pool lastUsed timestamp on reverse stream activity, and exits when
+// the connection closes.
+func (d *Daemon) serveDialerReverseConn(local, remote a2al.Address, conn quic.Connection) {
+	if conn == nil {
+		return
+	}
+	ac := &host.AgentConn{
+		Connection: conn,
+		Local:      local,
+		Remote:     remote,
+	}
+	var streamCount atomic.Int64
+	ctx := conn.Context()
+	for {
+		str, err := conn.AcceptStream(ctx)
+		if err != nil {
+			return
+		}
+		if d.connPool != nil {
+			d.connPool.touchConn(conn)
+		}
+		if streamCount.Load() >= maxStreamsPerConn {
+			_ = str.Close()
+			continue
+		}
+		streamCount.Add(1)
+		go func() {
+			defer streamCount.Add(-1)
+			d.dispatchWhitelistedStream(ac, str, reverseAllowedMagics)
+		}()
+	}
+}
+
+// dispatchWhitelistedStream reads the 4-byte stream magic and dispatches ONLY
+// if the magic is in allowed. All other magics and bare payloads are closed
+// immediately without ever touching bridgeInboundStream or service_tcp.
+func (d *Daemon) dispatchWhitelistedStream(ac *host.AgentConn, str quic.Stream, allowed map[string]bool) {
+	magic, n, err := takeStreamMagic(str)
+	if n != streamMagicLen || err != nil {
+		_ = str.Close()
+		return
+	}
+	key := string(magic[:])
+	if !allowed[key] {
+		_ = str.Close()
+		return
+	}
+	h := d.streamHandler(key)
+	if h == nil {
+		_ = str.Close()
+		return
+	}
+	h(ac, str, "")
 }
 
 // looksLikeA2Magic reports a 4-byte prefix of the form "a2??". Unknown such

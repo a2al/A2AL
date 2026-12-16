@@ -53,15 +53,19 @@ func (h *Host) serveDebugStatsMerged(w http.ResponseWriter, r *http.Request) {
 	}
 	st := h.node.DebugStatsData()
 	out := map[string]any{
-		"rx_packets_verified":     st.RxPackets,
-		"tx_packets":              st.TxPackets,
-		"rpc_completed":           st.RPCOK,
-		"total_peers":             st.TotalPeers,
-		"reach_1h":                st.Reach1h,
-		"reach_24h":               st.Reach24h,
-		"reach_7d":                  st.Reach7d,
-		"estimated_network_size":    st.EstimatedNetworkSize,
-		"unique_nodes_since_start":  st.UniqueNodesSinceStart,
+		"rx_packets_verified":      st.RxPackets,
+		"tx_packets":               st.TxPackets,
+		"rpc_completed":            st.RPCOK,
+		"total_peers":              st.TotalPeers,
+		"reach_1h":                 st.Reach1h,
+		"reach_24h":                st.Reach24h,
+		"reach_7d":                 st.Reach7d,
+		"estimated_network_size":   st.EstimatedNetworkSize,
+		"estimated_backbone_size":  st.EstimatedBackboneSize,
+		"unique_nodes_since_start": st.UniqueNodesSinceStart,
+	}
+	if st.BackboneEstimateConfidence > 0 {
+		out["backbone_estimate_confidence"] = st.BackboneEstimateConfidence
 	}
 	h.signalStatsMu.RLock()
 	fn := h.signalStats

@@ -38,20 +38,103 @@ const (
 	// throttles are refreshed immediately on wake.
 	// 3× netWatchPeriod gives a comfortable margin over normal scheduler jitter.
 	netSleepWakeThreshold = 30 * time.Second
+
+	// netExternalCoalesce is the trailing-edge coalescing window for host-OS
+	// network callbacks (e.g. Android ConnectivityManager.NetworkCallback firing
+	// onLost → onAvailable → onLinkPropertiesChanged within ~1 s). Authoritative
+	// OS events bypass the 10 s poll + 5 s debounce path while waiting briefly
+	// for routes to settle before launching a single cascade.
+	netExternalCoalesce = 1500 * time.Millisecond
 )
+
+// TriggerNetworkChange signals the daemon that the host OS reported a network
+// topology change (e.g. Android ConnectivityManager.NetworkCallback or iOS
+// NWPathMonitor). Multiple rapid callbacks within netExternalCoalesce are
+// coalesced into one cascade inside runNetworkMonitor.
+//
+// OfflineSuspect semantics: unlike sleep/wake, a live hot-switch MUST NOT
+// unconditionally set SetOfflineSuspect(true), because the first Observe PONG
+// inside handleNetworkChangeCascade would immediately fire recoveryNotify and
+// race forcePublishNodeOnce with an incomplete NATUnknown record. Mirroring
+// pollNetworkFingerprint, OfflineSuspect is only set when no outbound IP route
+// currently exists (true local outage).
+func (d *Daemon) TriggerNetworkChange() {
+	if d == nil {
+		return
+	}
+	if d.h != nil && d.h.Node() != nil {
+		v4, v6 := daemonOutboundIP()
+		if v4 == nil && v6 == nil {
+			d.h.Node().SetOfflineSuspect(true)
+		}
+	}
+	if d.netExternalTrigger == nil {
+		return
+	}
+	select {
+	case d.netExternalTrigger <- struct{}{}:
+	default:
+	}
+}
 
 func (d *Daemon) runNetworkMonitor(ctx context.Context) {
 	t := time.NewTicker(netWatchPeriod)
 	defer t.Stop()
 	lastTick := time.Now()
+
+	// Independent trailing-edge coalesce timer for TriggerNetworkChange.
+	// Kept strictly separate from pollNetworkFingerprint's debounce state so
+	// both trigger paths remain independently debuggable.
+	var extTimer *time.Timer
+	var extC <-chan time.Time
+	stopExtTimer := func() {
+		if extTimer == nil {
+			return
+		}
+		if !extTimer.Stop() {
+			select {
+			case <-extTimer.C:
+			default:
+			}
+		}
+		extC = nil
+	}
+	defer stopExtTimer()
+
+	coalesce := d.netExternalCoalesce
+	if coalesce <= 0 {
+		coalesce = netExternalCoalesce
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-d.netExternalTrigger:
+			if extTimer == nil {
+				extTimer = time.NewTimer(coalesce)
+			} else {
+				if !extTimer.Stop() {
+					select {
+					case <-extTimer.C:
+					default:
+					}
+				}
+				extTimer.Reset(coalesce)
+			}
+			extC = extTimer.C
+		case <-extC:
+			extC = nil
+			if d.log != nil {
+				d.log.Info("external network change detected, triggering cascade")
+			}
+			d.resetFingerprintAndCascade(ctx)
 		case now := <-t.C:
 			if now.Sub(lastTick) > netSleepWakeThreshold {
-				d.log.Info("sleep/wake detected, triggering cascade",
-					"gap", now.Sub(lastTick).Truncate(time.Second))
+				if d.log != nil {
+					d.log.Info("sleep/wake detected, triggering cascade",
+						"gap", now.Sub(lastTick).Truncate(time.Second))
+				}
 				d.onSleepWakeDetected(ctx)
 			}
 			lastTick = now
@@ -61,14 +144,23 @@ func (d *Daemon) runNetworkMonitor(ctx context.Context) {
 }
 
 // onSleepWakeDetected handles a sleep/wake event inferred from a large clock
-// gap between ticker ticks. It resets the fingerprint baseline so the next
-// poll re-evaluates the current network topology from scratch, and immediately
-// triggers a cascade without waiting for the normal debounce window.
+// gap between ticker ticks. It marks connectivity suspect, resets the
+// fingerprint baseline, and immediately triggers a cascade.
 func (d *Daemon) onSleepWakeDetected(ctx context.Context) {
 	// Mark connectivity suspect immediately: QUIC connections are frozen
 	// during sleep and peer health must not accumulate penalties before
 	// the first successful RPC confirms the network is back.
-	d.h.Node().SetOfflineSuspect(true)
+	if d.h != nil && d.h.Node() != nil {
+		d.h.Node().SetOfflineSuspect(true)
+	}
+	d.resetFingerprintAndCascade(ctx)
+}
+
+// resetFingerprintAndCascade clears the fingerprint baseline so the next poll
+// re-evaluates the topology from scratch, then starts a cascade asynchronously.
+// Shared by sleep/wake and authoritative host-OS network callbacks (neither
+// counts toward poll-based flap detection).
+func (d *Daemon) resetFingerprintAndCascade(ctx context.Context) {
 	d.netMu.Lock()
 	d.netStableFP = "" // force re-baseline on next pollNetworkFingerprint
 	d.netPendingFP = ""
@@ -298,7 +390,11 @@ func (d *Daemon) handleNetworkChangeCascade(ctx context.Context) {
 	//   bound to the old interface/NAT mapping and must be treated as invalid.
 	//   EvictAll makes HasConn=false immediately so subsequent RPCs fall back
 	//   to UDP or trigger re-punch without waiting for a timeout to expose it.
+	//   Also clear failure-backoff records in the Mode A connPool (without
+	//   touching any cached connections) so previously unreachable peers can be
+	//   retried immediately on the new network.
 	d.h.DHTpunchPool().EvictAll()
+	d.connPool.ClearBackoffs()
 
 	// ② Bootstrap recovery in background — must not consume the cascade budget.
 	go func() {
@@ -307,8 +403,11 @@ func (d *Daemon) handleNetworkChangeCascade(ctx context.Context) {
 		d.maybeRebootstrap(rbCtx)
 	}()
 
-	// ③ Invalidate stale ext-IP and reach-hint caches.
+	// ③ Invalidate stale ext-IP and reach-hint caches, and probe live /signal
+	//   WebSocket sessions in parallel with Observe/NATProbe so half-open TCP
+	//   sockets reconnect before forcePublishNodeOnce runs.
 	d.h.InvalidateNetworkCaches()
+	d.triggerICESignalPing()
 
 	// ④ Observe and NAT probe concurrently — no dependency between them.
 	//   Saves ~10 s vs the previous serial order (10 s + 20 s → max 20 s).
@@ -332,8 +431,13 @@ func (d *Daemon) handleNetworkChangeCascade(ctx context.Context) {
 	// ⑤ Force-publish unconditionally: the cached endpoint fingerprint may be
 	//   stale after a network change, and Signal hubs need time to reconnect.
 	//   forcePublishNodeOnce relaxes peer health throttles and gates on Signal
-	//   readiness so the published record includes live hub URLs.
-	d.forcePublishNodeOnce(ctx)
+	//   readiness so the published record includes live hub URLs. When it
+	//   succeeds, also push fresh records for active delegated agents and wake
+	//   any queued 1:1 chat deliveries.
+	if d.forcePublishNodeOnce(ctx) {
+		d.republishRegisteredAgents(ctx)
+		d.wakeUnsentChats()
+	}
 
 	// ⑥ Our endpoints moved, so pushes aimed at us during the outage went
 	//   nowhere. Re-align every live AID's groups rather than waiting for the

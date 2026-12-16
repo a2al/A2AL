@@ -76,10 +76,15 @@ func newTestDaemon(t *testing.T) *Daemon {
 	h.SetDecideAccess(func(local, remote a2al.Address, secret string, src net.Addr) bool {
 		return d.decideAccess(local, remote, secret, src, accessService)
 	})
+	d.inboundConns = newInboundConnRegistry()
 	d.connPool = newModeAConnPool(func(context.Context, a2al.Address, a2al.Address, *protocol.EndpointRecord, bool, bool) (quic.Connection, bool, error) {
 		return nil, false, errEnvelopeUnavailable
 	}, d.log)
+	d.connPool.setOnConnCached(func(local, remote a2al.Address, conn quic.Connection) {
+		go d.serveDialerReverseConn(local, remote, conn)
+	})
 	d.connPool.setOnLive(d.notePathLive)
+	h.SetBidirectionalStreams(true)
 	d.initChat()
 	return d
 }

@@ -40,12 +40,55 @@ type tlsDelegationExt struct {
 	Proof     []byte `cbor:"2,keyasint"` // CBOR-encoded DelegationProof
 }
 
+// verifyDelegationExt checks whether cert carries an oidA2ALDelegation X.509
+// extension and, if present, cryptographically verifies that:
+//   - the CBOR payload decodes cleanly and carries a 21-byte AgentAddr;
+//   - proof.OpPub equals the certificate's Ed25519 public key;
+//   - proof.AgentAddr equals de.AgentAddr (prevents swapping the claimed AID);
+//   - identity.VerifyDelegation succeeds at nowUnix (valid master signature and not expired).
+func verifyDelegationExt(cert *x509.Certificate, pub ed25519.PublicKey, nowUnix uint64) (a2al.Address, bool, error) {
+	for _, ext := range cert.Extensions {
+		if !ext.Id.Equal(oidA2ALDelegation) {
+			continue
+		}
+		var extCBOR []byte
+		if _, err := asn1.Unmarshal(ext.Value, &extCBOR); err != nil {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation ext: %v", errPeerMismatch, err)
+		}
+		var de tlsDelegationExt
+		if err := cbor.Unmarshal(extCBOR, &de); err != nil {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation ext cbor: %v", errPeerMismatch, err)
+		}
+		if len(de.AgentAddr) != len(a2al.Address{}) {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation ext agent addr length", errPeerMismatch)
+		}
+		proof, err := identity.ParseDelegationProof(de.Proof)
+		if err != nil {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation proof: %v", errPeerMismatch, err)
+		}
+		if !bytes.Equal(proof.OpPub, pub) {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation op key", errPeerMismatch)
+		}
+		if !bytes.Equal(proof.AgentAddr, de.AgentAddr) {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation agent addr mismatch", errPeerMismatch)
+		}
+		if err := identity.VerifyDelegation(proof, nowUnix, nil); err != nil {
+			return a2al.Address{}, true, fmt.Errorf("%w: delegation: %v", errPeerMismatch, err)
+		}
+		var agentAID a2al.Address
+		copy(agentAID[:], de.AgentAddr)
+		return agentAID, true, nil
+	}
+	return a2al.Address{}, false, nil
+}
+
 // verifyPeerEd25519 checks that a raw certificate chain contains a single
 // Ed25519 leaf whose public key derives to a valid AID. If expectAddr is
-// non-zero, the derived AID must match it exactly.
+// non-zero, the verified AID must match it exactly.
 // For Phase 3 delegated agents, the cert contains an oidA2ALDelegation extension
-// carrying the AID and a DelegationProof; these are verified as fallback when
-// the cert's signing key does not directly derive expectAddr.
+// carrying the AID and a DelegationProof; whenever that extension is present,
+// it is ALWAYS cryptographically verified (including on the server side where
+// expectAddr is zero) so an attacker cannot spoof an arbitrary AID.
 func verifyPeerEd25519(rawCerts [][]byte, expectAddr a2al.Address) (a2al.Address, error) {
 	if len(rawCerts) == 0 {
 		return a2al.Address{}, errNoLeafCert
@@ -58,47 +101,23 @@ func verifyPeerEd25519(rawCerts [][]byte, expectAddr a2al.Address) (a2al.Address
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return a2al.Address{}, errNotEd25519
 	}
+	if agentAID, hasDeleg, derr := verifyDelegationExt(cert, pub, uint64(time.Now().Unix())); hasDeleg {
+		if derr != nil {
+			return a2al.Address{}, derr
+		}
+		if expectAddr != (a2al.Address{}) && agentAID != expectAddr {
+			return a2al.Address{}, fmt.Errorf("%w: got %s, want %s", errPeerMismatch, agentAID, expectAddr)
+		}
+		return agentAID, nil
+	}
 	addr, err := crypto.AddressFromPublicKey(pub)
 	if err != nil {
 		return a2al.Address{}, err
 	}
-	if expectAddr == (a2al.Address{}) || addr == expectAddr {
-		return addr, nil
+	if expectAddr != (a2al.Address{}) && addr != expectAddr {
+		return a2al.Address{}, fmt.Errorf("%w: got %s, want %s", errPeerMismatch, addr, expectAddr)
 	}
-	// Delegation fallback: look for the a2al delegation extension.
-	for _, ext := range cert.Extensions {
-		if !ext.Id.Equal(oidA2ALDelegation) {
-			continue
-		}
-		var extCBOR []byte
-		if _, err := asn1.Unmarshal(ext.Value, &extCBOR); err != nil {
-			return a2al.Address{}, fmt.Errorf("%w: delegation ext: %v", errPeerMismatch, err)
-		}
-		var de tlsDelegationExt
-		if err := cbor.Unmarshal(extCBOR, &de); err != nil {
-			return a2al.Address{}, fmt.Errorf("%w: delegation ext cbor: %v", errPeerMismatch, err)
-		}
-		if len(de.AgentAddr) != len(a2al.Address{}) {
-			return a2al.Address{}, fmt.Errorf("%w: delegation ext agent addr length", errPeerMismatch)
-		}
-		var agentAID a2al.Address
-		copy(agentAID[:], de.AgentAddr)
-		if agentAID != expectAddr {
-			return a2al.Address{}, fmt.Errorf("%w: got %s, want %s", errPeerMismatch, agentAID, expectAddr)
-		}
-		proof, err := identity.ParseDelegationProof(de.Proof)
-		if err != nil {
-			return a2al.Address{}, fmt.Errorf("%w: delegation proof: %v", errPeerMismatch, err)
-		}
-		if !bytes.Equal(proof.OpPub, pub) {
-			return a2al.Address{}, fmt.Errorf("%w: delegation op key", errPeerMismatch)
-		}
-		if err := identity.VerifyDelegation(proof, uint64(time.Now().Unix()), nil); err != nil {
-			return a2al.Address{}, fmt.Errorf("%w: delegation: %v", errPeerMismatch, err)
-		}
-		return agentAID, nil
-	}
-	return a2al.Address{}, fmt.Errorf("%w: got %s, want %s", errPeerMismatch, addr, expectAddr)
+	return addr, nil
 }
 
 // quicServerTLS returns a TLS config for the QUIC listener.
@@ -211,9 +230,10 @@ func buildEd25519Cert(priv ed25519.PrivateKey, extraExts []pkix.Extension) (tls.
 	}, nil
 }
 
-// PeerAddressFromConn extracts the remote peer's AID from a QUIC connection's
-// TLS state (works after mutual TLS handshake). For Phase 3 delegated agents,
-// it returns the AID from the delegation extension rather than the op-key-derived address.
+// PeerAddressFromConn extracts the remote peer's verified AID from a QUIC
+// connection's TLS state (works after mutual TLS handshake). For Phase 3
+// delegated agents, it verifies the delegation extension before returning the
+// delegated AID.
 func PeerAddressFromConn(tlsPeerCerts []*x509.Certificate) (a2al.Address, error) {
 	if len(tlsPeerCerts) == 0 {
 		return a2al.Address{}, errNoLeafCert
@@ -223,21 +243,11 @@ func PeerAddressFromConn(tlsPeerCerts []*x509.Certificate) (a2al.Address, error)
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return a2al.Address{}, errNotEd25519
 	}
-	for _, ext := range cert.Extensions {
-		if !ext.Id.Equal(oidA2ALDelegation) {
-			continue
+	if agentAID, hasDeleg, err := verifyDelegationExt(cert, pub, uint64(time.Now().Unix())); hasDeleg {
+		if err != nil {
+			return a2al.Address{}, err
 		}
-		var extCBOR []byte
-		if _, err := asn1.Unmarshal(ext.Value, &extCBOR); err != nil {
-			break
-		}
-		var de tlsDelegationExt
-		if err := cbor.Unmarshal(extCBOR, &de); err != nil || len(de.AgentAddr) != len(a2al.Address{}) {
-			break
-		}
-		var addr a2al.Address
-		copy(addr[:], de.AgentAddr)
-		return addr, nil
+		return agentAID, nil
 	}
 	return crypto.AddressFromPublicKey(pub)
 }

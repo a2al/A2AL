@@ -215,9 +215,11 @@ type Host struct {
 	// src is the QUIC remote address (for holder-side logging / rate limits).
 	// Nil means allow (tests / hosts without a registry).
 	decideAccess func(local, remote a2al.Address, secret string, src net.Addr) bool
-	svcMu        sync.Mutex
-	svcStream    map[quic.Connection]struct{}
-	envStream    map[quic.Connection]struct{}
+	svcMu       sync.Mutex
+	svcStream   map[quic.Connection]struct{}
+	envStream   map[quic.Connection]struct{}
+	bidiStream  map[quic.Connection]struct{}
+	bidiEnabled bool
 
 	// peerPubkeys caches the Ed25519 identity public key for each peer AID
 	// observed via verified incoming mailbox records.  A given AID always maps
@@ -405,8 +407,9 @@ func New(cfg Config) (*Host, error) {
 		hasV4:     outboundIPv4() != nil,
 		hasV6:     !cfg.DisableIPv6 && outboundIPv6() != nil,
 		punchPool: punchPool,
-		svcStream: make(map[quic.Connection]struct{}),
-		envStream: make(map[quic.Connection]struct{}),
+		svcStream:  make(map[quic.Connection]struct{}),
+		envStream:  make(map[quic.Connection]struct{}),
+		bidiStream: make(map[quic.Connection]struct{}),
 		agents: map[a2al.Address]*agentEntry{
 			myAddr: {addr: myAddr, priv: priv, cert: defaultCert},
 		},
@@ -1527,7 +1530,7 @@ func (h *Host) doDialerControlStream(ctx context.Context, conn quic.Connection, 
 	// Send hint + FIN (best-effort: A→B write failure resets the stream but
 	// does not fail the connection). Then read acceptor's reply: if B→A stream
 	// delivery fails, the connection is closed and must not be cached.
-	if err := sendDialerMsgs(str, expectRemote, heldSeq); err != nil {
+	if err := sendDialerMsgs(str, expectRemote, heldSeq, h.bidirectionalStreamsEnabled()); err != nil {
 		h.log.Debug("control: send dialer msgs", "remote_aid", expectRemote, "err", err)
 		str.CancelWrite(0) // reset stream so acceptor unblocks from readDialerMsgs
 		return nil
@@ -1622,6 +1625,45 @@ func (h *Host) noteEnvelopeStream(conn quic.Connection) {
 		<-conn.Context().Done()
 		h.svcMu.Lock()
 		delete(h.envStream, conn)
+		h.svcMu.Unlock()
+	}()
+}
+
+// SetBidirectionalStreams controls whether outbound a2r2 handshakes advertise
+// ctrlMsgBidirectionalStreams (0x09). Callers must only enable this when they
+// run a reverse AcceptStream loop on cached outbound connections.
+func (h *Host) SetBidirectionalStreams(enabled bool) {
+	h.svcMu.Lock()
+	h.bidiEnabled = enabled
+	h.svcMu.Unlock()
+}
+
+func (h *Host) bidirectionalStreamsEnabled() bool {
+	h.svcMu.Lock()
+	defer h.svcMu.Unlock()
+	return h.bidiEnabled
+}
+
+// PeerBidirectional reports whether the dialer of an accepted connection
+// advertised BidirectionalStreams (0x09) on Stream 0.
+func (h *Host) PeerBidirectional(conn quic.Connection) bool {
+	if h == nil || conn == nil {
+		return false
+	}
+	h.svcMu.Lock()
+	defer h.svcMu.Unlock()
+	_, ok := h.bidiStream[conn]
+	return ok
+}
+
+func (h *Host) noteBidirectionalStream(conn quic.Connection) {
+	h.svcMu.Lock()
+	h.bidiStream[conn] = struct{}{}
+	h.svcMu.Unlock()
+	go func() {
+		<-conn.Context().Done()
+		h.svcMu.Lock()
+		delete(h.bidiStream, conn)
 		h.svcMu.Unlock()
 	}()
 }
@@ -1824,10 +1866,12 @@ func (h *Host) doAcceptorControlStream(ctx context.Context, conn quic.Connection
 	case string(agentRouteMagicV2): // a2r2: full control exchange
 
 		// Read dialer's control messages (blocks until dialer FIN).
-		heldSeq, _, rerr := readDialerMsgs(str)
+		heldSeq, _, bidirectional, rerr := readDialerMsgs(str)
 		if rerr != nil {
 			h.log.Debug("control: read dialer msgs", "err", rerr)
 			heldSeq = 0 // assume dialer has nothing; push all records
+		} else if bidirectional {
+			h.noteBidirectionalStream(conn)
 		}
 
 		// Look up fresh topic records for the target agent in the local store.

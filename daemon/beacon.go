@@ -5,10 +5,11 @@ package daemon
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"log/slog"
-	"encoding/binary"
+	"math/rand/v2"
 	"net"
 	"sort"
 	"strings"
@@ -44,14 +45,31 @@ const (
 	//     a few of the K-closest nodes were unreachable (timeout) and their slots
 	//     were filled by slightly further nodes.
 	// Below this count the query was likely cut short (sparse routing table or
-	// early context cancellation) and beacon fallback is still attempted.
+	// early context cancellation) and auxiliary fallback is still attempted.
 	beaconResolveContactThreshold = 20
 
-	// beaconPerPeerTimeout is the per-beacon deadline for a single FindValue RPC.
-	// Keeping it short (3 s) prevents an offline beacon from stalling the fallback
+	// beaconPerPeerTimeout is the per-peer deadline for a single FindValue RPC.
+	// Keeping it short (3 s) prevents an offline peer from stalling the fallback
 	// iteration; the caller's context provides the outer bound.
 	beaconPerPeerTimeout = 3 * time.Second
+
+	// beaconFailThreshold is the number of consecutive distinct RPC failures
+	// required before an address enters read-path cooldown.
+	beaconFailThreshold = 3
+
+	// beaconFailCoalesceWindow merges concurrent RPC failures within one timeout
+	// window into a single failure event so a transient burst does not trip cooldown.
+	beaconFailCoalesceWindow = beaconPerPeerTimeout
+
+	// beaconCooldownBase is the nominal read-path cooldown duration (±25% jitter).
+	beaconCooldownBase = 60 * time.Second
 )
+
+type beaconAddrHealth struct {
+	fails     int
+	lastFail  time.Time
+	coolUntil time.Time
+}
 
 // beaconManager handles supplemental DHT store fan-out and last-resort read fallback
 // against a dedicated DNS TXT name (well-known multi-address list, same origin as
@@ -59,8 +77,12 @@ const (
 type beaconManager struct {
 	mu        sync.RWMutex
 	addrs     []net.Addr
+	health    map[string]*beaconAddrHealth
 	lastDNSAt time.Time
 	dnsOnce   sync.Mutex // serialises concurrent refreshes
+
+	nowFn      func() time.Time     // optional override for tests
+	cooldownFn func() time.Duration // optional override for tests
 
 	active    atomic.Bool
 	storeSent atomic.Uint64
@@ -72,7 +94,82 @@ type beaconManager struct {
 }
 
 func newBeaconManager(node *dht.Node, cfg *config.Config, log *slog.Logger) *beaconManager {
-	return &beaconManager{node: node, cfg: cfg, log: log}
+	return &beaconManager{
+		health: make(map[string]*beaconAddrHealth),
+		node:   node,
+		cfg:    cfg,
+		log:    log,
+	}
+}
+
+func (b *beaconManager) now() time.Time {
+	if b.nowFn != nil {
+		return b.nowFn()
+	}
+	return time.Now()
+}
+
+func (b *beaconManager) nextCooldown() time.Duration {
+	if b.cooldownFn != nil {
+		return b.cooldownFn()
+	}
+	// Uniformly jitter within [0.75, 1.25] * beaconCooldownBase (45s–75s).
+	minDur := beaconCooldownBase * 3 / 4
+	spread := int64(beaconCooldownBase / 2)
+	return minDur + time.Duration(rand.Int64N(spread+1))
+}
+
+func (b *beaconManager) recordSuccess(addr net.Addr) {
+	if b == nil || addr == nil {
+		return
+	}
+	b.mu.Lock()
+	delete(b.health, addr.String())
+	b.mu.Unlock()
+}
+
+func (b *beaconManager) recordFailure(addr net.Addr) {
+	if b == nil || addr == nil {
+		return
+	}
+	now := b.now()
+	key := addr.String()
+	b.mu.Lock()
+	if b.health == nil {
+		b.health = make(map[string]*beaconAddrHealth)
+	}
+	st := b.health[key]
+	if st == nil {
+		st = &beaconAddrHealth{}
+		b.health[key] = st
+	}
+	if !st.lastFail.IsZero() && now.Sub(st.lastFail) < beaconFailCoalesceWindow {
+		b.mu.Unlock()
+		return
+	}
+	st.lastFail = now
+	st.fails++
+	if st.fails >= beaconFailThreshold {
+		st.coolUntil = now.Add(b.nextCooldown())
+	}
+	b.mu.Unlock()
+}
+
+func (b *beaconManager) filterReady(addrs []net.Addr) []net.Addr {
+	if len(addrs) == 0 {
+		return nil
+	}
+	now := b.now()
+	b.mu.RLock()
+	var ready []net.Addr
+	for _, a := range addrs {
+		if st := b.health[a.String()]; st != nil && now.Before(st.coolUntil) {
+			continue
+		}
+		ready = append(ready, a)
+	}
+	b.mu.RUnlock()
+	return ready
 }
 
 // start initialises the manager. Call once after DHT node is running.
@@ -97,7 +194,7 @@ func (b *beaconManager) start(ctx context.Context, agentKeysFn func() []a2al.Nod
 }
 
 // trySelfIdentify checks whether this node's public IP (v4 or v6) appears in
-// the well-known beacon address list. If so, enables the high-capacity local
+// the well-known address list. If so, enables the high-capacity local
 // store path (same behaviour as the operator high-capacity role in config).
 //
 // Hairpin detection and auxiliary node self-identification are intentionally separate
@@ -210,9 +307,11 @@ func (b *beaconManager) StoreAll(ctx context.Context, keys []a2al.NodeID) {
 						dial = a
 					}
 					if err != nil {
+						b.recordFailure(a)
 						b.log.Debug("aux-dht store failed", "addr", a, "dial", dial, "path", meta.Reason(), "key", hex.EncodeToString(k[:4]), "err", err)
 						return
 					}
+					b.recordSuccess(a)
 					if !stored {
 						b.log.Debug("aux-dht store rejected", "addr", a, "dial", dial, "path", meta.Reason(), "key", hex.EncodeToString(k[:4]))
 						return
@@ -231,23 +330,23 @@ func (b *beaconManager) StoreAll(ctx context.Context, keys []a2al.NodeID) {
 }
 
 // FindRecords walks the well-known address set and returns records from the
-// first beacon that supplies a non-empty response.
+// first peer that supplies a non-empty response.
 //
 // Load distribution: the iteration start is derived from the first two bytes of
-// key, so different keys naturally spread across different beacons while RTT
+// key, so different keys naturally spread across different peers while RTT
 // ordering (from shuffledAddrs) is still preserved within the rotation.  Same
-// key always picks the same primary beacon (cache-friendly).
+// key always picks the same primary peer (cache-friendly).
 //
-// Availability: each beacon is contacted with a short per-peer timeout so that
-// offline beacons cannot stall the fallback path.  Empty responses are not
+// Availability: each peer is contacted with a short per-peer timeout so that
+// offline peers cannot stall the fallback path.  Empty responses are not
 // treated as authoritative; iteration continues until a non-empty result is
-// found or all beacons are exhausted.
+// found or all peers are exhausted.
 func (b *beaconManager) FindRecords(ctx context.Context, key a2al.NodeID, recType uint8) ([]protocol.SignedRecord, error) {
-	addrs := b.shuffledAddrs()
+	addrs := b.filterReady(b.shuffledAddrs())
 	if len(addrs) == 0 {
 		return nil, nil
 	}
-	// Rotate the RTT-sorted list by a key-derived offset for load distribution.
+	// Rotate the ready RTT-sorted list by a key-derived offset for load distribution.
 	// binary.BigEndian.Uint16 gives a stable, cheap hash of the key prefix.
 	if n := len(addrs); n > 1 {
 		offset := int(binary.BigEndian.Uint16(key[:2])) % n
@@ -259,14 +358,18 @@ func (b *beaconManager) FindRecords(ctx context.Context, key a2al.NodeID, recTyp
 		if ctx.Err() != nil {
 			break
 		}
-		// Per-beacon timeout: avoid stalling on an offline node.
+		// Per-peer timeout: avoid stalling on an offline node.
 		bctx, bcancel := context.WithTimeout(ctx, beaconPerPeerTimeout)
 		recs, _, err := b.node.FindValueWithNodes(bctx, addr, key, recType, false)
 		bcancel()
 		if err != nil {
+			if ctx.Err() == nil {
+				b.recordFailure(addr)
+			}
 			b.log.Debug("aux-dht find", "addr", addr, "err", err)
-			continue // offline / unreachable; try next beacon
+			continue // offline / unreachable; try next peer
 		}
+		b.recordSuccess(addr)
 		var out []protocol.SignedRecord
 		for _, r := range recs {
 			if protocol.VerifySignedRecord(r, now) != nil {
@@ -283,7 +386,7 @@ func (b *beaconManager) FindRecords(ctx context.Context, key a2al.NodeID, recTyp
 			b.queryHits.Add(1)
 			return out, nil // found records – return immediately
 		}
-		// Empty response from this beacon (does not hold this key); try next.
+		// Empty response from this peer (does not hold this key); try next.
 	}
 	return nil, nil
 }
@@ -409,7 +512,7 @@ func (d *Daemon) resolveTracked(ctx context.Context, aid a2al.Address) (*protoco
 }
 
 // beaconShouldFallbackForResolve reports whether a failed resolve call warrants
-// a beacon fallback, given the error and the number of distinct nodes that were
+// an auxiliary fallback, given the error and the number of distinct nodes that were
 // contacted during the iterative query.
 //
 // Design for "DHT sufficient":
@@ -417,14 +520,14 @@ func (d *Daemon) resolveTracked(ctx context.Context, aid a2al.Address) (*protoco
 //     That result is authoritative only when contacted ≥ beaconResolveContactThreshold
 //     (20 = K+4): if 20 or more distinct peers replied (not just timed out) with
 //     no record, the target's neighbourhood was covered and repeating the question
-//     to a beacon adds nothing.
+//     on the auxiliary path adds nothing.
 //   - contacted < 20 means the query was cut short (sparse routing table,
-//     context deadline, etc.) — beacon fallback is appropriate.
+//     context deadline, etc.) — auxiliary fallback is appropriate.
 //   - Any other error (timeout, network error) means the query was incomplete;
-//     beacon is always tried regardless of contact count.
+//     auxiliary fallback is always tried regardless of contact count.
 func (d *Daemon) beaconShouldFallbackForResolve(err error, contacted int) bool {
 	if !errors.Is(err, dht.ErrNoEndpoint) {
-		return true // incomplete query; always try beacon
+		return true // incomplete query; always try auxiliary fallback
 	}
 	return contacted < beaconResolveContactThreshold
 }
@@ -472,8 +575,8 @@ func (d *Daemon) discoverFromBeacon(ctx context.Context, services []string) []pr
 		}
 	}
 
-	// Well-known set in RTT order; use the first that returns a usable result.
-	for _, addr := range d.beacon.shuffledAddrs() {
+	// Well-known set in RTT order (excluding cooled-down addresses); use the first that returns a usable result.
+	for _, addr := range d.beacon.filterReady(d.beacon.shuffledAddrs()) {
 		entries := beaconQueryServicesAt(ctx, d.beacon, addr, services)
 		if entries != nil {
 			return entries
@@ -506,8 +609,12 @@ func beaconQueryServicesAt(ctx context.Context, b *beaconManager, addr net.Addr,
 
 	recs, _, err := b.node.FindValueWithNodes(ctx, addr, protocol.TopicNodeID(services[0]), protocol.RecTypeTopic, false)
 	if err != nil {
+		if ctx.Err() == nil {
+			b.recordFailure(addr)
+		}
 		return nil // unreachable
 	}
+	b.recordSuccess(addr)
 	candidates := filterEntries(recs, services[0])
 	if len(candidates) == 0 || len(services) == 1 {
 		out := make([]protocol.TopicEntry, 0, len(candidates))
@@ -523,8 +630,12 @@ func beaconQueryServicesAt(ctx context.Context, b *beaconManager, addr net.Addr,
 	for _, svc := range services[1:] {
 		recs, _, err = b.node.FindValueWithNodes(ctx, addr, protocol.TopicNodeID(svc), protocol.RecTypeTopic, false)
 		if err != nil {
+			if ctx.Err() == nil {
+				b.recordFailure(addr)
+			}
 			return nil // well-known address dropped mid-query; let caller try next
 		}
+		b.recordSuccess(addr)
 		present := filterEntries(recs, svc)
 		for aid := range candidates {
 			if _, ok := present[aid]; !ok {

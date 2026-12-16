@@ -105,6 +105,10 @@ type modeAConnPool struct {
 	// (including repair replacements). Cache hits do not call it. The
 	// callback must not run under p.mu.
 	onLive func(local, remote a2al.Address)
+	// onConnCached is invoked after a connection is newly written into the
+	// pool (off p.mu), giving callers a pure lifecycle hook without coupling
+	// the pool to gateway or reverse-stream handling.
+	onConnCached func(local, remote a2al.Address, conn quic.Connection)
 }
 
 func newModeAConnPool(dial dialFunc, log *slog.Logger) *modeAConnPool {
@@ -121,6 +125,32 @@ func (p *modeAConnPool) setOnLive(fn func(local, remote a2al.Address)) {
 	}
 	p.mu.Lock()
 	p.onLive = fn
+	p.mu.Unlock()
+}
+
+func (p *modeAConnPool) setOnConnCached(fn func(local, remote a2al.Address, conn quic.Connection)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.onConnCached = fn
+	p.mu.Unlock()
+}
+
+// touchConn refreshes lastUsed for the pooled entry matching conn, if present.
+// Used when reverse streams arrive on an outbound connection so the dialer's
+// idle evictor does not close an actively used connection.
+func (p *modeAConnPool) touchConn(conn quic.Connection) {
+	if p == nil || conn == nil {
+		return
+	}
+	p.mu.Lock()
+	for _, ent := range p.pool {
+		if ent != nil && ent.conn == conn {
+			ent.lastUsed = time.Now()
+			break
+		}
+	}
 	p.mu.Unlock()
 }
 
@@ -231,8 +261,12 @@ func (p *modeAConnPool) startDial(ctx context.Context, key connPoolKey, local, r
 		p.evictIfFull()
 		p.pool[key] = &connPoolEntry{conn: conn, isRelayed: isRelayed, lastUsed: time.Now()}
 		onLive := p.onLive
+		onConnCached := p.onConnCached
 		p.log.Debug("connpool: connection cached", "key", key.String(), "is_relayed", isRelayed)
 		p.mu.Unlock()
+		if onConnCached != nil {
+			onConnCached(local, remote, conn)
+		}
 		if onLive != nil {
 			onLive(local, remote)
 		}
@@ -462,6 +496,22 @@ func (p *modeAConnPool) release(local, remote a2al.Address, noRelay bool) {
 	p.mu.Lock()
 	if ent, ok := p.pool[key]; ok && ent.refs > 0 {
 		ent.refs--
+	}
+	p.mu.Unlock()
+}
+
+// ClearBackoffs removes failure-backoff entries (ent.conn == nil) from the pool
+// without touching any cached connections. Called after a confirmed network
+// change so previously unreachable peers can be retried immediately.
+func (p *modeAConnPool) ClearBackoffs() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	for k, ent := range p.pool {
+		if ent == nil || ent.conn == nil {
+			delete(p.pool, k)
+		}
 	}
 	p.mu.Unlock()
 }

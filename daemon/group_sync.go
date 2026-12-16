@@ -22,6 +22,15 @@ import (
 
 const groupSyncTimeout = 30 * time.Second
 
+// errGroupSyncHandshake marks an error during the initial Have exchange before
+// any peer frame has been received. Only round-0 handshake errors that also
+// indicate a dead transport (excluding EOF/StreamError/ctx cancel) evict the
+// pooled connection.
+type errGroupSyncHandshake struct{ err error }
+
+func (e *errGroupSyncHandshake) Error() string { return e.err.Error() }
+func (e *errGroupSyncHandshake) Unwrap() error { return e.err }
+
 // acceptGroupSync handles an inbound QUIC stream whose magic bytes "a2gp" have
 // already been consumed by dispatchInboundStream.
 //
@@ -120,13 +129,21 @@ func (d *Daemon) SyncGroupWith(ctx context.Context, groupID [32]byte, localAID, 
 		return 0, fmt.Errorf("group sync: open stream: %w", err)
 	}
 	defer str.Close()
-	_ = str.SetDeadline(time.Now().Add(groupSyncTimeout))
+	if dl, ok := syncCtx.Deadline(); ok {
+		_ = str.SetDeadline(dl)
+	}
 
 	// Send magic + group ID.
 	if _, err := str.Write([]byte(protocol.MagicGroupSync)); err != nil {
+		if d.connPool != nil && isStreamDeadConnErr(ctx, conn, err) {
+			d.connPool.evictUnheld(conn)
+		}
 		return 0, fmt.Errorf("group sync: write magic: %w", err)
 	}
 	if _, err := str.Write(groupID[:]); err != nil {
+		if d.connPool != nil && isStreamDeadConnErr(ctx, conn, err) {
+			d.connPool.evictUnheld(conn)
+		}
 		return 0, fmt.Errorf("group sync: write group_id: %w", err)
 	}
 
@@ -160,6 +177,10 @@ func (d *Daemon) SyncGroupWith(ctx context.Context, groupID [32]byte, localAID, 
 		stats, serr := runGroupSync(store, str, str)
 		if serr != nil {
 			str.Close()
+			var hsErr *errGroupSyncHandshake
+			if round == 0 && errors.As(serr, &hsErr) && d.connPool != nil && isStreamDeadConnErr(ctx, conn, serr) {
+				d.connPool.evictUnheld(conn)
+			}
 			syncErr = serr
 			break
 		}
@@ -212,7 +233,7 @@ func runGroupSync(store *group.Store, r io.Reader, w io.Writer) (groupSyncStats,
 	heads := store.Heads()
 	localHave := uint64(store.EntryCount())
 	if err := protocol.WriteGroupHave(w, heads, localHave); err != nil {
-		return zero, fmt.Errorf("group sync: send have: %w", err)
+		return zero, &errGroupSyncHandshake{err: fmt.Errorf("group sync: send have: %w", err)}
 	}
 
 	// Step 2: read peer's Have, compute missing, send Want or Done.
@@ -223,7 +244,7 @@ func runGroupSync(store *group.Store, r io.Reader, w io.Writer) (groupSyncStats,
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			return zero, fmt.Errorf("group sync: peer has no replica for this group (or group unknown): %w", err)
 		}
-		return zero, fmt.Errorf("group sync: read peer have: %w", err)
+		return zero, &errGroupSyncHandshake{err: fmt.Errorf("group sync: read peer have: %w", err)}
 	}
 	if ft != protocol.FrameTypeGroupHave {
 		return zero, fmt.Errorf("group sync: expected Have frame, got 0x%02x", ft)

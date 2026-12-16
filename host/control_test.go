@@ -13,14 +13,28 @@ import (
 func TestSendDialerMsgsHintOnly(t *testing.T) {
 	pr, pw := io.Pipe()
 	go func() {
-		_ = sendDialerMsgs(pw, a2al.Address{1}, 7)
+		_ = sendDialerMsgs(pw, a2al.Address{1}, 7, false)
 	}()
-	held, tok, err := readDialerMsgs(pr)
+	held, tok, bidi, err := readDialerMsgs(pr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held != 7 || tok != "" {
-		t.Fatalf("held=%d tok=%q", held, tok)
+	if held != 7 || tok != "" || bidi {
+		t.Fatalf("held=%d tok=%q bidi=%v", held, tok, bidi)
+	}
+}
+
+func TestSendDialerMsgsBidirectional(t *testing.T) {
+	pr, pw := io.Pipe()
+	go func() {
+		_ = sendDialerMsgs(pw, a2al.Address{1}, 11, true)
+	}()
+	held, tok, bidi, err := readDialerMsgs(pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held != 11 || tok != "" || !bidi {
+		t.Fatalf("held=%d tok=%q bidi=%v, want bidi=true", held, tok, bidi)
 	}
 }
 

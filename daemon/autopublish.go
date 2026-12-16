@@ -231,6 +231,15 @@ func (d *Daemon) maybeRepublishNodeOnEndpointChange(ctx context.Context) {
 
 	// Also push updated endpoint to all registered agents so their records
 	// reflect the new address without waiting for the next periodic tick.
+	d.republishRegisteredAgents(ctx)
+}
+
+// republishRegisteredAgents pushes fresh endpoint records for all registered
+// agents that are still alive (fresh heartbeat or reachable service_tcp).
+func (d *Daemon) republishRegisteredAgents(ctx context.Context) {
+	if d.reg == nil {
+		return
+	}
 	d.regMu.RLock()
 	agents := d.reg.List()
 	d.regMu.RUnlock()
@@ -250,19 +259,19 @@ func (d *Daemon) maybeRepublishNodeOnEndpointChange(ctx context.Context) {
 // published record includes live Signal URLs.  If no hub connects in time the
 // publish proceeds and pendingSignalRepublish is set; flush() will republish
 // once a hub comes online.
-func (d *Daemon) forcePublishNodeOnce(ctx context.Context) {
+func (d *Daemon) forcePublishNodeOnce(ctx context.Context) bool {
 	if !d.cfg.AutoPublish {
 		d.netMu.Lock()
 		d.deferredEndpointEval = false
 		d.netMu.Unlock()
-		return
+		return false
 	}
 
 	// Prevent concurrent force-publish calls from racing on nodePublishSeq.
 	// If a force publish is already in flight, the record will be fresh by the
 	// time it finishes; no need for a second one to immediately follow.
 	if !d.forcePublishMu.TryLock() {
-		return
+		return false
 	}
 	defer d.forcePublishMu.Unlock()
 
@@ -274,7 +283,7 @@ func (d *Daemon) forcePublishNodeOnce(ctx context.Context) {
 		d.deferredEndpointEval = true
 		d.netMu.Unlock()
 		d.log.Debug("force node publish suppressed: flapping")
-		return
+		return false
 	}
 	d.netMu.Unlock()
 
@@ -294,7 +303,7 @@ func (d *Daemon) forcePublishNodeOnce(ctx context.Context) {
 			// No hub within timeout; publish now and let flush() republish later.
 			d.pendingSignalRepublish.Store(true)
 		case <-ctx.Done():
-			return
+			return false
 		}
 	}
 
@@ -305,11 +314,12 @@ func (d *Daemon) forcePublishNodeOnce(ctx context.Context) {
 		d.netMu.Lock()
 		d.deferredEndpointEval = true
 		d.netMu.Unlock()
-		return
+		return false
 	}
 	d.netMu.Lock()
 	d.deferredEndpointEval = false
 	d.netMu.Unlock()
+	return true
 }
 
 func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
@@ -607,16 +617,14 @@ func (d *Daemon) autoPublishMainLoop(ctx context.Context) {
 		case <-recoveryNotify:
 			// First successful RPC after a long outage: force-publish so
 			// peers get a fresh record with current endpoint / Signal URLs,
-			// then push updated records for all registered agents.
+			// then push updated records for all registered agents and wake
+			// any queued 1:1 chat deliveries.
 			go func() {
 				rCtx, cancel := context.WithTimeout(ctx, 120*time.Second)
 				defer cancel()
-				d.forcePublishNodeOnce(rCtx)
-				d.regMu.RLock()
-				agents := d.reg.List()
-				d.regMu.RUnlock()
-				for _, e := range agents {
-					d.tryRepublishAgent(rCtx, e.AID)
+				if d.forcePublishNodeOnce(rCtx) || !d.cfg.AutoPublish {
+					d.republishRegisteredAgents(rCtx)
+					d.wakeUnsentChats()
 				}
 			}()
 		}

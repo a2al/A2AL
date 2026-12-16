@@ -123,7 +123,8 @@ type Daemon struct {
 	// across every room that AID is a center of.
 	centerBuckets map[a2al.Address]*tokenBucket
 
-	iceRegNotify chan struct{} // ICE /signal registration refresh (buffered)
+	iceRegNotify     chan struct{} // ICE /signal registration refresh (buffered)
+	iceNetChangePing chan struct{} // ICE /signal liveness ping on network change (buffered)
 
 	// signalReady receives a token whenever ≥1 Signal hub transitions from
 	// disconnected to connected. Used by forcePublishNodeOnce to gate the
@@ -143,6 +144,11 @@ type Daemon struct {
 	// and evicted passively (no keepalive).
 	connPool *modeAConnPool
 
+	// inboundConns indexes live accepted Mode A connections whose dialer
+	// advertised a2r2 BidirectionalStreams (0x09) for reverse protocol-stream
+	// borrowing (read-only; lifecycle remains owned by the dialer).
+	inboundConns *inboundConnRegistry
+
 	// tunnels tracks all open multiplexed tunnels (POST /tunnel/{aid}).
 	tunnels *tunnelRegistry
 
@@ -158,6 +164,8 @@ type Daemon struct {
 	nodePublishQuietTill time.Time
 	deferredEndpointEval bool
 	netChangeNotify      chan struct{} // confirmed network-change events (buffered)
+	netExternalTrigger   chan struct{} // host-OS network-change callback signal (buffered)
+	netExternalCoalesce  time.Duration // override for tests; 0 uses default netExternalCoalesce
 	netCascadeRunning    bool
 	netFingerprintFn     func() string
 	testNowFn            func() time.Time
@@ -344,9 +352,11 @@ func New(cfg Config) (*Daemon, error) {
 		bus:              NewEventBus(log),
 		evtLog:           NewEventLog(),
 		// subMgr is initialised in Run() after mboxStore is ready.
-		iceRegNotify:    make(chan struct{}, 1),
-		netChangeNotify: make(chan struct{}, 1),
-		signalReady:     make(chan struct{}, 1),
+		iceRegNotify:       make(chan struct{}, 1),
+		iceNetChangePing:   make(chan struct{}, 1),
+		netChangeNotify:    make(chan struct{}, 1),
+		netExternalTrigger: make(chan struct{}, 1),
+		signalReady:        make(chan struct{}, 1),
 		beacon:          newBeaconManager(h.Node(), &nodeCfg, log),
 		demo:            newDemoManager(),
 	}
@@ -368,7 +378,12 @@ func New(cfg Config) (*Daemon, error) {
 		}
 		return h.ConnectFromRecordFor(ctx, local, remote, er, opts)
 	}, log)
+	d.inboundConns = newInboundConnRegistry()
+	d.connPool.setOnConnCached(func(local, remote a2al.Address, conn quic.Connection) {
+		go d.serveDialerReverseConn(local, remote, conn)
+	})
 	d.connPool.setOnLive(d.notePathLive)
+	h.SetBidirectionalStreams(true)
 	d.tunnels = newTunnelRegistry()
 	if tlsCfg, err := loadOrCreateTunnelTLS(cfg.DataDir); err != nil {
 		log.Warn("tunnel tls: cert init failed, tunnel will use plain HTTP", "err", err)
