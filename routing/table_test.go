@@ -678,3 +678,36 @@ func TestNetSizeSamples_MainBucketsOnlyAndImmutable(t *testing.T) {
 		}
 	}
 }
+
+func TestIntroSamples_MainBucketsOnlyAndImmutable(t *testing.T) {
+	var self a2al.NodeID
+	tb := NewTable(self, nil)
+	now := time.Now()
+
+	for i := byte(1); i <= K; i++ {
+		ni := nodeInfoMSBVariant(0x80, i)
+		ni.IP = []byte{198, 51, 100, i}
+		ni.Port = 4121
+		tb.Add(ni, EntryMeta{VerifiedAt: now}, now)
+	}
+	// Overflow into pending: must not appear in IntroSamples.
+	pendingNI := nodeInfoMSBVariant(0x80, 201)
+	pendingNI.IP = []byte{203, 0, 113, 201}
+	if tb.Add(pendingNI, EntryMeta{}, now) {
+		t.Fatal("expected overflow hearsay to land in pending")
+	}
+
+	samples := tb.IntroSamples()
+	if len(samples) != K {
+		t.Fatalf("IntroSamples len = %d, want %d", len(samples), K)
+	}
+	samples[0].Info.IP[0] = 0
+	for _, s := range tb.IntroSamples() {
+		if s.Info.NodeID[31] == 201 {
+			t.Fatal("pending entry leaked into IntroSamples")
+		}
+		if s.Info.IP[0] != 198 {
+			t.Fatalf("table IP mutated through IntroSamples clone: %v", s.Info.IP)
+		}
+	}
+}

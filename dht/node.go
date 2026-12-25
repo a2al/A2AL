@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -154,13 +155,13 @@ const badHealthThreshold = 2
 // probeInitDelay<<10 ≈ 8.5 h, which is effectively "give up for now".
 const maxBackoffShift = 10
 
-// correlatedFailThreshold is the number of distinct peers that must fail within
-// correlatedFailWindow before the failures are considered correlated (i.e. caused
-// by a local network outage rather than individual remote-side problems).
+// correlatedFailThreshold is the number of distinct remote destinations (by IP)
+// that must fail within correlatedFailWindow before the failures are considered
+// correlated (i.e. caused by a local network outage rather than remote issues).
 // When reached, SetOfflineSuspect(true) is called automatically.
 const correlatedFailThreshold = 4
 
-// correlatedFailWindow is the sliding time window over which distinct-peer
+// correlatedFailWindow is the sliding time window over which distinct remote-IP
 // failures are counted for correlated-failure detection.
 const correlatedFailWindow = 15 * time.Second
 
@@ -184,8 +185,8 @@ type familyHealth struct {
 	everUsed bool
 
 	// Learned-path inbound/outbound path hints (per address family).
-	skipColdUDP   bool       // prefer ICE/QUIC over cold stable UDP; not a hard ban
-	skipColdAt    time.Time  // when skipColdUDP was set
+	skipColdUDP   bool      // prefer ICE/QUIC over cold stable UDP; not a hard ban
+	skipColdAt    time.Time // when skipColdUDP was set
 	lastInbound   *net.UDPAddr
 	lastInboundAt time.Time
 }
@@ -233,7 +234,7 @@ type Node struct {
 	peerMu sync.Mutex
 	peers  map[string]*peerAddrs
 
-	addrToID sync.Map // addr.String() → a2al.NodeID (reverse of peers map)
+	addrToID sync.Map // addr.String() → addrIDEntry (rank-guarded reverse of peers map)
 
 	hearsayMu           sync.Mutex
 	hearsayInFlightID   map[a2al.NodeID]struct{}
@@ -255,7 +256,7 @@ type Node struct {
 	statsTx  atomic.Uint64
 	statsRPC atomic.Uint64 // outbound request/response pairs (sendAndWait success)
 
-	statsStoreRx        atomic.Uint64 // incoming STORE RPCs accepted by this node
+	statsStoreRx         atomic.Uint64 // incoming STORE RPCs accepted by this node
 	statsFindValueServed atomic.Uint64 // incoming FIND_VALUE RPCs answered with ≥1 record
 
 	decodeErrNext atomic.Int64 // unix-nano: next time a decode-error WARN may fire
@@ -288,12 +289,13 @@ type Node struct {
 
 	// correlatedFailMu guards correlatedFail* fields.
 	correlatedFailMu sync.Mutex
-	// correlatedFailPeers is the set of distinct peer keys that have failed
-	// within the current correlatedFailWindow. Using a set (not a counter)
-	// prevents a single misbehaving peer from counting multiple times and
-	// triggering a false outage signal. When len reaches
-	// correlatedFailThreshold, SetOfflineSuspect(true) is called.
-	// Reset to nil on any success.
+	// correlatedFailPeers is the set of distinct remote destination keys
+	// (normalized remote IP without port; non-UDP test fallback uses addr.String())
+	// that have failed within the current correlatedFailWindow. Keying by remote IP
+	// prevents a single dead host running multiple containers or leaving multiple
+	// stale NodeIDs on one IP from counting multiple times and triggering a false
+	// local-outage signal. When len reaches correlatedFailThreshold,
+	// SetOfflineSuspect(true) is called. Reset to nil on any success.
 	correlatedFailPeers map[string]struct{}
 	// correlatedFailWindowStart is the beginning of the current counting window.
 	// The window resets when the threshold is reached or when more than
@@ -310,9 +312,9 @@ type Node struct {
 	natProbeEchoMap map[string]*probeEchoEntry // srcIP string → rate entry
 
 	repMu         sync.RWMutex
-	repSets       map[repKey]*repSet    // (storeKey, publisher) → replication tracking
-	replCh        chan replTask         // 过程一 → 过程二: replication work items
-	renewInFlight map[repKey]struct{}   // keys with a renewBackground goroutine running
+	repSets       map[repKey]*repSet  // (storeKey, publisher) → replication tracking
+	replCh        chan replTask       // 过程一 → 过程二: replication work items
+	renewInFlight map[repKey]struct{} // keys with a renewBackground goroutine running
 
 	// passiveRouting suppresses proactive FindNode queries when true.
 	// Set via SetPassiveRouting; used by passive-mode nodes that fill their
@@ -328,11 +330,11 @@ type Node struct {
 	learnedPathFirst atomic.Bool
 
 	// deliverPlanLogMu guards deliverPlanLogged (transition-only deliver plan debug).
-	deliverPlanLogMu sync.Mutex
+	deliverPlanLogMu  sync.Mutex
 	deliverPlanLogged map[string]string // nodeIDKey(peer) → last logged plan signature
 
 	// pushMu guards pushHandler.
-	pushMu      sync.RWMutex
+	pushMu sync.RWMutex
 	// pushHandler is called when this node receives a MsgDHTPush from a DHT node.
 	// Returns true if the message was new (causing the sender to renew its oneShot subscription).
 	pushHandler func(key a2al.NodeID, rec protocol.SignedRecord) bool
@@ -400,29 +402,29 @@ func NewNode(cfg Config) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{
-		tr:             cfg.Transport,
-		ks:             cfg.Keystore,
-		addr:           addr,
-		nid:            nid,
-		store:          NewStore(cfg.RecordAuth, cfg.MaxStoreKeys),
-		ctx:            ctx,
-		cancel:         cancel,
-		log:            logger,
-		wait:            make(map[string]*waitEntry),
-		peers:           make(map[string]*peerAddrs),
-		health:          make(map[string]*peerHealthEntry),
-		natProbeWait:    make(map[string]chan struct{}),
-		natProbeEchoMap: make(map[string]*probeEchoEntry),
-		repSets:        make(map[repKey]*repSet),
-		replCh:         make(chan replTask, replChBuf),
+		tr:                cfg.Transport,
+		ks:                cfg.Keystore,
+		addr:              addr,
+		nid:               nid,
+		store:             NewStore(cfg.RecordAuth, cfg.MaxStoreKeys),
+		ctx:               ctx,
+		cancel:            cancel,
+		log:               logger,
+		wait:              make(map[string]*waitEntry),
+		peers:             make(map[string]*peerAddrs),
+		health:            make(map[string]*peerHealthEntry),
+		natProbeWait:      make(map[string]chan struct{}),
+		natProbeEchoMap:   make(map[string]*probeEchoEntry),
+		repSets:           make(map[repKey]*repSet),
+		replCh:            make(chan replTask, replChBuf),
 		renewInFlight:     make(map[repKey]struct{}),
-		epPrefetchNeg:  make(map[string]epPrefetchNegEntry),
+		epPrefetchNeg:     make(map[string]epPrefetchNegEntry),
 		deliverPlanLogged: make(map[string]string),
 		onObservedAddr:    cfg.OnObservedAddr,
-		auth:           cfg.RecordAuth,
-		punch:          cfg.PunchTransport,
-		pushHandler:    cfg.PushHandler,
-		recoveryNotify: make(chan struct{}, 1),
+		auth:              cfg.RecordAuth,
+		punch:             cfg.PunchTransport,
+		pushHandler:       cfg.PushHandler,
+		recoveryNotify:    make(chan struct{}, 1),
 	}
 	n.learnedPathFirst.Store(cfg.LearnedPathFirst)
 	n.table = routing.NewTable(nid, nil)
@@ -477,23 +479,23 @@ func (n *Node) recvLoop() {
 func (n *Node) dispatchIncoming(from net.Addr, ch inboundChannel, dec *protocol.DecodedMessage) {
 	n.inboundLearn(from, ch, dec)
 	switch dec.Header.MsgType {
-		case protocol.MsgPing:
+	case protocol.MsgPing:
 		n.onPing(from, ch, dec)
-		case protocol.MsgFindNode:
+	case protocol.MsgFindNode:
 		n.onFindNode(from, ch, dec)
-		case protocol.MsgFindValue:
+	case protocol.MsgFindValue:
 		n.onFindValue(from, ch, dec)
-		case protocol.MsgStore:
+	case protocol.MsgStore:
 		n.onStore(from, ch, dec)
-		case protocol.MsgNATProbeReq:
+	case protocol.MsgNATProbeReq:
 		n.onNATProbeReq(from, ch, dec)
-		case protocol.MsgNATProbeEcho:
+	case protocol.MsgNATProbeEcho:
 		n.onNATProbeEcho(from, ch, dec)
 	case protocol.MsgDHTPush:
 		n.onDHTPush(from, ch, dec)
-		default:
-		}
+	default:
 	}
+}
 
 // InjectReceived processes a pre-received DHT message from an external
 // transport (e.g. a punched QUIC stream managed by the host layer).
@@ -692,11 +694,21 @@ func (n *Node) remember(from net.Addr, ch inboundChannel, dec *protocol.DecodedM
 		}
 	}
 	n.peerMu.Unlock()
-	if !isNeverDialableUDP(from) {
-	n.addrToID.Store(from.String(), id)
+	if ch != inboundChannelQUIC && !isNeverDialableUDP(from) {
+		n.storeAddrToID(from, id, rankVerified)
 	}
 	// Inbound message = direct-contact evidence; set VerifiedAt now.
-	n.tabAdd(nodeInfoFromMessage(dec, from), routing.EntryMeta{VerifiedAt: time.Now()}, from)
+	// Never write never-dialable coordinates into the routing table; on Mode B
+	// QUIC also strip scope-local ICE addresses (e.g. fe80::) so tabAdd can
+	// upgrade from a routable EndpointRecord or preserve an existing table IP.
+	ni := nodeInfoFromMessage(dec, from)
+	if udp, ok := from.(*net.UDPAddr); ok {
+		if isNeverDialableUDP(udp) || (ch == inboundChannelQUIC && !isRoutableUDP(udp)) {
+			ni.IP = nil
+			ni.Port = 0
+		}
+	}
+	n.tabAdd(ni, routing.EntryMeta{VerifiedAt: time.Now()}, from)
 }
 
 // tabAdd inserts or refreshes ni in the routing table.
@@ -753,27 +765,41 @@ func (n *Node) tabAdd(ni protocol.NodeInfo, meta routing.EntryMeta, directFrom n
 	// destination and must NOT override an ephemeral address that was actually used —
 	// the published port is unlikely to match the port the NAT will use next time.
 	//
-	// Use family-aware lookup to avoid replacing ni.IP with a different-family address.
-	if len(ni.IP) > 0 {
-		recs := n.LocalStoreGet(nid, protocol.RecTypeEndpoint)
-		for _, sr := range recs {
-			if er, err := protocol.ParseEndpointRecord(sr); err == nil {
-				if er.NatType < protocol.NATSymmetric {
-					ref := &net.UDPAddr{IP: net.IP(ni.IP)}
-					if ua := firstEndpointAddrForFamily(&er, ref); ua != nil {
-						if ip4 := ua.IP.To4(); ip4 != nil {
-							ni.IP = append([]byte(nil), ip4...)
-						} else {
-							ni.IP = append([]byte(nil), ua.IP.To16()...)
-						}
-						ni.Port = uint16(ua.Port)
-						if _, ok := directFrom.(*net.UDPAddr); ok {
-							n.BindPeerAnchor(nid, ua)
-						}
+	// Use family-aware lookup when ni.IP is present to avoid replacing it with a
+	// different-family address; when ni.IP was cleared (e.g. Mode B QUIC over a
+	// scope-local ICE address), fall back to the first routable v4 or v6 anchor.
+	recs := n.LocalStoreGet(nid, protocol.RecTypeEndpoint)
+	for _, sr := range recs {
+		if er, err := protocol.ParseEndpointRecord(sr); err == nil {
+			if er.NatType < protocol.NATSymmetric {
+				var ua *net.UDPAddr
+				if len(ni.IP) > 0 {
+					ua = firstEndpointAddrForFamily(&er, &net.UDPAddr{IP: net.IP(ni.IP)})
+				} else {
+					v4Ref := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
+					v6Ref := &net.UDPAddr{IP: net.IPv6loopback}
+					primary, secondary := v4Ref, v6Ref
+					if udp, ok := directFrom.(*net.UDPAddr); ok && udp.IP != nil && udp.IP.To4() == nil {
+						primary, secondary = v6Ref, v4Ref
+					}
+					ua = firstEndpointAddrForFamily(&er, primary)
+					if ua == nil {
+						ua = firstEndpointAddrForFamily(&er, secondary)
 					}
 				}
-				break
+				if ua != nil {
+					if ip4 := ua.IP.To4(); ip4 != nil {
+						ni.IP = append([]byte(nil), ip4...)
+					} else {
+						ni.IP = append([]byte(nil), ua.IP.To16()...)
+					}
+					ni.Port = uint16(ua.Port)
+					if _, ok := directFrom.(*net.UDPAddr); ok {
+						n.BindPeerAnchor(nid, ua)
+					}
+				}
 			}
+			break
 		}
 	}
 
@@ -950,37 +976,51 @@ func (n *Node) PeerRTT(addr net.Addr) time.Duration {
 	return e.familyFor(addr).rtt
 }
 
+type addrIDEntry struct {
+	id   a2al.NodeID
+	rank addrRank
+}
+
 // lookupPeerID returns the NodeID associated with addr, if known.
 func (n *Node) lookupPeerID(addr net.Addr) (a2al.NodeID, bool) {
+	if addr == nil {
+		return a2al.NodeID{}, false
+	}
 	v, ok := n.addrToID.Load(addr.String())
 	if !ok {
 		return a2al.NodeID{}, false
 	}
-	return v.(a2al.NodeID), true
+	return v.(addrIDEntry).id, true
 }
 
-// adaptNodeListForAsker rewrites each NodeInfo's IP:Port for FIND_* responses.
-// Priority per node (aligned with tabAdd endpoint upgrade): endpoint anchor
-// (NatType < Symmetric) → routing-table IP:Port → peers bestStable fallback.
-func (n *Node) adaptNodeListForAsker(nodes []protocol.NodeInfo, asker net.Addr) []protocol.NodeInfo {
-	askerUDP, ok := asker.(*net.UDPAddr)
-	if !ok {
-		return nodes // non-UDP asker: adaptation not possible
+// storeAddrToID records addr → id in the reverse index unless an entry with a
+// strictly higher evidence rank already occupies addr. Equal or higher rank
+// replaces the mapping so verified peers can hand over reused sockets while
+// unverified hearsay cannot hijack a verified socket.
+func (n *Node) storeAddrToID(addr net.Addr, id a2al.NodeID, rank addrRank) {
+	if addr == nil || isNeverDialableUDP(addr) {
+		return
 	}
-	askerIsV4 := askerUDP.IP.To4() != nil
-	out := make([]protocol.NodeInfo, 0, len(nodes))
-	for _, ni := range nodes {
-		var id a2al.NodeID
-		if len(ni.NodeID) == len(id) {
-			copy(id[:], ni.NodeID)
-			ni = n.adaptNodeInfoForAsker(ni, id, askerIsV4)
+	k := addr.String()
+	next := addrIDEntry{id: id, rank: rank}
+	for {
+		cur, loaded := n.addrToID.LoadOrStore(k, next)
+		if !loaded {
+			return
 		}
-		out = append(out, ni)
+		prev := cur.(addrIDEntry)
+		if rank < prev.rank || prev == next {
+			return
+		}
+		if n.addrToID.CompareAndSwap(k, cur, next) {
+			return
+		}
 	}
-	return out
 }
 
 // adaptNodeInfoForAsker rewrites ni.IP/Port for propagation to asker.
+// Priority per node (aligned with tabAdd endpoint upgrade): endpoint anchor
+// (NatType < Symmetric) → routing-table IP:Port → peers bestStable fallback.
 func (n *Node) adaptNodeInfoForAsker(ni protocol.NodeInfo, id a2al.NodeID, askerIsV4 bool) protocol.NodeInfo {
 	familyRef := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)}
 	if !askerIsV4 {
@@ -1239,17 +1279,18 @@ func (n *Node) recordFailure(id a2al.NodeID, addr net.Addr) {
 	if lastSuccessNano == 0 {
 		return
 	}
+	cfKey := correlatedFailKey(id, addr)
 	now := time.Now()
 	n.correlatedFailMu.Lock()
 	if n.correlatedFailWindowStart.IsZero() || now.Sub(n.correlatedFailWindowStart) > correlatedFailWindow {
-		// Start a fresh window with this peer as the first entry.
-		n.correlatedFailPeers = map[string]struct{}{key: {}}
+		// Start a fresh window with this remote destination as the first entry.
+		n.correlatedFailPeers = map[string]struct{}{cfKey: {}}
 		n.correlatedFailWindowStart = now
 	} else {
 		if n.correlatedFailPeers == nil {
 			n.correlatedFailPeers = make(map[string]struct{})
 		}
-		n.correlatedFailPeers[key] = struct{}{}
+		n.correlatedFailPeers[cfKey] = struct{}{}
 	}
 	// Only trigger when the threshold is reached AND the last success
 	// predates the current window — proving the failures are not merely
@@ -1262,6 +1303,46 @@ func (n *Node) recordFailure(id a2al.NodeID, addr net.Addr) {
 	if triggered {
 		n.SetOfflineSuspect(true)
 	}
+}
+
+// correlatedFailKey extracts a normalized remote-host deduplication key for
+// local-outage detection. UDP endpoints are keyed by canonical IP without port
+// (IPv4-mapped IPv6 unmapped to v4) so multiple ghost NodeIDs or containers on
+// one dead remote host count as a single vote. Non-UDP test transports fall
+// back to addr.String().
+func correlatedFailKey(id a2al.NodeID, addr net.Addr) string {
+	normalizeIP := func(ip net.IP) (string, bool) {
+		if len(ip) == 0 {
+			return "", false
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return "ip4:" + ip4.String(), true
+		}
+		if ip16 := ip.To16(); ip16 != nil {
+			return "ip6:" + ip16.String(), true
+		}
+		return "", false
+	}
+	if u, ok := addr.(*net.UDPAddr); ok && u != nil {
+		if k, ok := normalizeIP(u.IP); ok {
+			return k
+		}
+	}
+	if addr != nil {
+		s := addr.String()
+		if host, _, err := net.SplitHostPort(s); err == nil {
+			if idx := strings.IndexByte(host, '%'); idx >= 0 {
+				host = host[:idx]
+			}
+			if k, ok := normalizeIP(net.ParseIP(host)); ok {
+				return k
+			}
+		}
+		if s != "" {
+			return "addr:" + s
+		}
+	}
+	return "id:" + nodeIDKey(id)
 }
 
 // PeerAllowContact returns true if at least one address family's back-off for
@@ -1455,7 +1536,7 @@ func (n *Node) PeerHealthOf(id a2al.NodeID) PeerHealthState {
 	}
 	// Collect active (ever-used) families.
 	if !e.v4.everUsed && !e.v6.everUsed {
-	return PeerHealthUnknown
+		return PeerHealthUnknown
 	}
 	// All active families must be Bad to declare the peer Bad.
 	if e.v4.everUsed && v4s != PeerHealthBad {
@@ -1487,8 +1568,10 @@ func (n *Node) IsPunching(id a2al.NodeID) bool {
 
 // tabNearestHealthy returns up to k routing-table peers sorted first by
 // health state (Good → Unknown → Bad) and then by XOR distance within each
-// group.  This ensures StoreAt and FIND_NODE responses prefer known-reachable
-// nodes while keeping Bad peers softly trailing in small networks.
+// group.  Used by outbound replica / direct-pool candidate selection so StoreAt
+// prefers known-reachable nodes while keeping Bad peers softly trailing in
+// small networks.  (Outbound FIND_NODE / FIND_VALUE introductions use
+// selectIntroNodes instead; see intro_pack.go.)
 //
 // Scans XOR-sorted peers across the full table rather than pre-truncating at
 // K*4 so that >64 Bad entries cannot crowd Good/Unknown peers out of the
@@ -1641,8 +1724,8 @@ func (n *Node) EstimatedNetworkSizeFiltered(cutoff time.Time) (int, float64) {
 // normal recordSuccess path.
 func (n *Node) absorbNodeInfo(ni protocol.NodeInfo, learnedFrom a2al.NodeID) {
 	meta := routing.EntryMeta{LearnedFrom: learnedFrom} // VerifiedAt zero = hearsay
-	n.tabAdd(ni, meta, nil)
 	if ni.Port == 0 || (len(ni.IP) != 4 && len(ni.IP) != 16) {
+		n.tabAdd(ni, meta, nil)
 		return
 	}
 	var id a2al.NodeID
@@ -1651,6 +1734,13 @@ func (n *Node) absorbNodeInfo(ni protocol.NodeInfo, learnedFrom a2al.NodeID) {
 	}
 	copy(id[:], ni.NodeID)
 	udp := &net.UDPAddr{IP: append([]byte(nil), ni.IP...), Port: int(ni.Port)}
+	// Reject non-routable hearsay coordinates (never-dialable like 127.0.0.1:9
+	// and scope-local like loopback or zone-less fe80::) before routing-table
+	// insertion so bogus/remote-local addresses cannot occupy bucket slots.
+	if !isRoutableUDP(udp) {
+		return
+	}
+	n.tabAdd(ni, meta, nil)
 	n.bindPeerLive(id, udp, rankHearsay)
 
 	// When ni.IP is a v4 address (typical: FIND_NODE response adapted for a v4
@@ -1664,10 +1754,8 @@ func (n *Node) absorbNodeInfo(ni protocol.NodeInfo, learnedFrom a2al.NodeID) {
 	}
 
 	// Opportunistic single probe for routing-critical hearsay nodes.
-	// Skip never-dialable and scope-local: probing 127.0.0.1 would hit this
-	// host, not the claimed remote coordinate.
-	if !isNeverDialableUDP(udp) && !isScopeLocalUDP(udp) &&
-		routing.BucketIndex(n.nid, id) >= hearsayProbeBucketThreshold {
+	// udp is already guaranteed routable by isRoutableUDP above.
+	if routing.BucketIndex(n.nid, id) >= hearsayProbeBucketThreshold {
 		n.healthMu.RLock()
 		hasHistory := n.health[nodeIDKey(id)] != nil
 		n.healthMu.RUnlock()
@@ -1735,7 +1823,7 @@ func (n *Node) bindPeerLive(id a2al.NodeID, addr net.Addr, rank addrRank) {
 		pa.fallback = addr
 	}
 	n.peerMu.Unlock()
-	n.addrToID.Store(addr.String(), id)
+	n.storeAddrToID(addr, id, rank)
 }
 
 // BindPeerAddr registers a Verified live dial address.
@@ -1830,7 +1918,7 @@ func (n *Node) BindPeerAnchor(id a2al.NodeID, addr net.Addr) {
 		pa.fallback = addr
 	}
 	n.peerMu.Unlock()
-	n.addrToID.Store(addr.String(), id)
+	n.storeAddrToID(addr, id, rankVerified)
 }
 
 // SetSelfExtIP records our own public IPv4 (from STUN/HTTP probe). Used to detect
@@ -1990,8 +2078,9 @@ func (n *Node) onFindNode(from net.Addr, ch inboundChannel, dec *protocol.Decode
 	target := dec.Body.(*protocol.BodyFindNode).Target
 	var tid a2al.NodeID
 	copy(tid[:], target)
+	askerID := a2al.NodeIDFromAddress(dec.SenderAddr)
 	resp := &protocol.BodyFindNodeResp{
-		Nodes:        n.adaptNodeListForAsker(n.tabNearestHealthy(tid, routing.K), from),
+		Nodes:        n.selectIntroNodes(tid, askerID, from, routing.K),
 		ObservedAddr: ObservedAddr(from),
 	}
 	for len(resp.Nodes) > 1 {
@@ -2009,11 +2098,12 @@ func (n *Node) onFindValue(from net.Addr, ch inboundChannel, dec *protocol.Decod
 	body := dec.Body.(*protocol.BodyFindValue)
 	var tid a2al.NodeID
 	copy(tid[:], body.Target)
+	askerID := a2al.NodeIDFromAddress(dec.SenderAddr)
 	now := time.Now()
 	records := n.store.GetAll(tid, body.RecType, now)
 	best := n.store.Get(tid, now)
 	resp := &protocol.BodyFindValueResp{
-		Nodes:        n.adaptNodeListForAsker(n.tabNearestHealthy(tid, routing.K), from),
+		Nodes:        n.selectIntroNodes(tid, askerID, from, routing.K),
 		ObservedAddr: ObservedAddr(from),
 		Records:      records,
 	}
@@ -2274,7 +2364,7 @@ func (n *Node) pushToSubscriber(key a2al.NodeID, rec protocol.SignedRecord, sub 
 	addr := sub.addr
 	hdr := protocol.Header{Version: protocol.ProtocolVersion, MsgType: protocol.MsgDHTPush}
 	body := &protocol.BodyDHTPush{Key: key[:], Record: rec}
-	dec, _, err := n.sendAndWait(ctx, &addr, hdr, body, protocol.MsgDHTPushACK)
+	dec, _, err := n.sendAndWait(ctx, a2al.NodeID{}, &addr, hdr, body, protocol.MsgDHTPushACK)
 	if err != nil {
 		n.log.Debug("dht_push: failed", "dst", addr.String(), "err", err)
 		return
@@ -2559,7 +2649,7 @@ const (
 // 1200 (MaxPacketSize) - 138 (overhead) - 12 (safety margin) = 1050.
 const maxResponsePayload = 1050
 
-func (n *Node) sendAndWait(ctx context.Context, to net.Addr, hdr protocol.Header, body any, expect uint8) (*protocol.DecodedMessage, deliverMeta, error) {
+func (n *Node) sendAndWait(ctx context.Context, knownID a2al.NodeID, to net.Addr, hdr protocol.Header, body any, expect uint8) (*protocol.DecodedMessage, deliverMeta, error) {
 	var lastMeta deliverMeta
 	for attempt := 0; attempt < rpcMaxAttempts; attempt++ {
 		if ctx.Err() != nil {
@@ -2576,7 +2666,10 @@ func (n *Node) sendAndWait(ctx context.Context, to net.Addr, hdr protocol.Header
 			n.unregisterWait(hdr.TxID)
 			return nil, lastMeta, err
 		}
-		peerID, _ := n.lookupPeerID(to)
+		peerID := knownID
+		if peerID == (a2al.NodeID{}) {
+			peerID, _ = n.lookupPeerID(to)
+		}
 		meta, err := n.deliver(ctx, peerID, to, raw)
 		lastMeta = meta
 		if err != nil {
@@ -2605,8 +2698,12 @@ func (n *Node) sendAndWait(ctx context.Context, to net.Addr, hdr protocol.Header
 			// fire first, skipping the eviction and leaving a stale conn in the
 			// pool that HasConn keeps selecting on every subsequent cycle.
 			if lastMeta.viaQUIC && n.punch != nil {
-				if peerID, ok := n.lookupPeerID(to); ok {
-					n.punch.InvalidateConn(peerID)
+				evictID := knownID
+				if evictID == (a2al.NodeID{}) {
+					evictID, _ = n.lookupPeerID(to)
+				}
+				if evictID != (a2al.NodeID{}) {
+					n.punch.InvalidateConn(evictID)
 				}
 			}
 			if ctx.Err() != nil {
@@ -2631,7 +2728,29 @@ func (n *Node) sendAndWait(ctx context.Context, to net.Addr, hdr protocol.Header
 	return nil, lastMeta, context.DeadlineExceeded
 }
 
-// sendToOrFallback delivers raw to the peer at addr via the L0 legacy path.
+// recordRPCFailure attributes a non-QUIC RPC failure to knownID when provided,
+// falling back to the addrToID reverse index only for bare-address callers
+// (e.g. bootstrap seeds, auxiliary peers). Penalises the actual dialAddr used.
+func (n *Node) recordRPCFailure(knownID a2al.NodeID, peer net.Addr, meta deliverMeta) {
+	if meta.viaQUIC {
+		return
+	}
+	failAddr := meta.dialAddr
+	if failAddr == nil {
+		failAddr = peer
+	}
+	id := knownID
+	if id == (a2al.NodeID{}) {
+		var ok bool
+		id, ok = n.lookupPeerID(peer)
+		if !ok {
+			return
+		}
+	}
+	n.recordFailure(id, failAddr)
+}
+
+// sendToOrFallback delivers raw to the peer at addr via the direct-UDP legacy path.
 // Tests and NAT-probe-adjacent callers use this directly; RPC paths go through deliver.
 func (n *Node) sendToOrFallback(ctx context.Context, to net.Addr, raw []byte) error {
 	return n.sendToOrFallbackLegacy(ctx, to, raw)
@@ -2672,21 +2791,9 @@ func (n *Node) pingIdentityForID(ctx context.Context, knownID a2al.NodeID, peer 
 	hdr := protocol.Header{Version: protocol.ProtocolVersion, MsgType: protocol.MsgPing, TxID: tx}
 	body := &protocol.BodyPing{Address: n.addr[:]}
 	t0 := time.Now()
-	dec, meta, err := n.sendAndWait(ctx, peer, hdr, body, protocol.MsgPong)
+	dec, meta, err := n.sendAndWait(ctx, knownID, peer, hdr, body, protocol.MsgPong)
 	if err != nil {
-		if !meta.viaQUIC {
-			failAddr := meta.dialAddr
-			if failAddr == nil {
-				failAddr = peer
-			}
-			if knownID != (a2al.NodeID{}) {
-				n.recordFailure(knownID, failAddr)
-			} else if id, ok := n.lookupPeerID(peer); ok {
-				// Penalise the address family actually used for the attempt (meta.dialAddr),
-				// not necessarily the caller's stable addr hint.
-				n.recordFailure(id, failAddr)
-			}
-		}
+		n.recordRPCFailure(knownID, peer, meta)
 		return nil, err
 	}
 	pong, ok := dec.Body.(*protocol.BodyPong)
@@ -2700,7 +2807,7 @@ func (n *Node) pingIdentityForID(ctx context.Context, knownID a2al.NodeID, peer 
 	n.BindPeerAddr(peerNID, peer)
 	n.tabAdd(ni, routing.EntryMeta{VerifiedAt: time.Now()}, peer)
 	var obs []byte
-	if len(pong.ObservedAddr) > 0 {
+	if len(pong.ObservedAddr) > 0 && !meta.viaNonMainQUIC {
 		obs = append([]byte(nil), pong.ObservedAddr...)
 	}
 	n.notifyObserved(peerNID, obs)
@@ -2720,23 +2827,19 @@ func (n *Node) pingIdentityForID(ctx context.Context, knownID a2al.NodeID, peer 
 // It is StoreReasonOK (0) on success or when the remote is an older node that
 // does not populate the field.
 func (n *Node) StoreAt(ctx context.Context, peer net.Addr, storeKey a2al.NodeID, rec protocol.SignedRecord) (stored bool, peerID a2al.NodeID, meta deliverMeta, reason protocol.StoreReason, err error) {
+	return n.storeAtForID(ctx, a2al.NodeID{}, peer, storeKey, rec)
+}
+
+func (n *Node) storeAtForID(ctx context.Context, knownID a2al.NodeID, peer net.Addr, storeKey a2al.NodeID, rec protocol.SignedRecord) (stored bool, peerID a2al.NodeID, meta deliverMeta, reason protocol.StoreReason, err error) {
 	body := &protocol.BodyStore{Record: rec}
 	if storeKey != (a2al.NodeID{}) {
 		body.Key = storeKey[:]
 	}
 	hdr := protocol.Header{Version: protocol.ProtocolVersion, MsgType: protocol.MsgStore}
 	t0 := time.Now()
-	dec, meta, err := n.sendAndWait(ctx, peer, hdr, body, protocol.MsgStoreResp)
+	dec, meta, err := n.sendAndWait(ctx, knownID, peer, hdr, body, protocol.MsgStoreResp)
 	if err != nil {
-		if id, ok := n.lookupPeerID(peer); ok && !meta.viaQUIC {
-			// Penalise the address family actually used for the attempt (meta.dialAddr),
-			// not necessarily the caller's stable addr hint.
-			failAddr := meta.dialAddr
-			if failAddr == nil {
-				failAddr = peer
-			}
-			n.recordFailure(id, failAddr)
-		}
+		n.recordRPCFailure(knownID, peer, meta)
 		return false, a2al.NodeID{}, meta, protocol.StoreReasonOK, err
 	}
 	peerNID := a2al.NodeIDFromAddress(dec.SenderAddr)
@@ -2773,31 +2876,29 @@ func (n *Node) rememberStoreSuccess(id a2al.NodeID, dial net.Addr) {
 	if dial == nil {
 		return
 	}
-	n.addrToID.Store(dial.String(), id)
+	n.storeAddrToID(dial, id, rankVerified)
 }
 
 // FindNode asks peer for closest nodes to target NodeID.
 func (n *Node) FindNode(ctx context.Context, peer net.Addr, target a2al.NodeID) ([]protocol.NodeInfo, error) {
+	return n.findNodeForID(ctx, a2al.NodeID{}, peer, target)
+}
+
+func (n *Node) findNodeForID(ctx context.Context, knownID a2al.NodeID, peer net.Addr, target a2al.NodeID) ([]protocol.NodeInfo, error) {
 	hdr := protocol.Header{Version: protocol.ProtocolVersion, MsgType: protocol.MsgFindNode}
 	body := &protocol.BodyFindNode{Target: target[:]}
 	t0 := time.Now()
-	dec, meta, err := n.sendAndWait(ctx, peer, hdr, body, protocol.MsgFindNodeResp)
+	dec, meta, err := n.sendAndWait(ctx, knownID, peer, hdr, body, protocol.MsgFindNodeResp)
 	if err != nil {
-		if id, ok := n.lookupPeerID(peer); ok && !meta.viaQUIC {
-			// Penalise the address family actually used for the attempt (meta.dialAddr),
-			// not necessarily the caller's stable addr hint.
-			failAddr := meta.dialAddr
-			if failAddr == nil {
-				failAddr = peer
-			}
-			n.recordFailure(id, failAddr)
-		}
+		n.recordRPCFailure(knownID, peer, meta)
 		return nil, err
 	}
 	peerNID := a2al.NodeIDFromAddress(dec.SenderAddr)
 	n.recordSuccess(peerNID, successDialAddr(peer, meta), time.Since(t0))
 	br := dec.Body.(*protocol.BodyFindNodeResp)
-	n.notifyObserved(peerNID, br.ObservedAddr)
+	if !meta.viaNonMainQUIC {
+		n.notifyObserved(peerNID, br.ObservedAddr)
+	}
 	return br.Nodes, nil
 }
 
@@ -2805,26 +2906,24 @@ func (n *Node) FindNode(ctx context.Context, peer net.Addr, target a2al.NodeID) 
 // subscribe=true sets OneShotSubscribe in the request, asking the peer to push future records.
 // Only pass subscribe=true in AggregateRecords mode (not point-in-time FindRecords lookups).
 func (n *Node) FindValueWithNodes(ctx context.Context, peer net.Addr, key a2al.NodeID, recType uint8, subscribe bool) ([]protocol.SignedRecord, []protocol.NodeInfo, error) {
+	return n.findValueWithNodesForID(ctx, a2al.NodeID{}, peer, key, recType, subscribe)
+}
+
+func (n *Node) findValueWithNodesForID(ctx context.Context, knownID a2al.NodeID, peer net.Addr, key a2al.NodeID, recType uint8, subscribe bool) ([]protocol.SignedRecord, []protocol.NodeInfo, error) {
 	hdr := protocol.Header{Version: protocol.ProtocolVersion, MsgType: protocol.MsgFindValue}
 	body := &protocol.BodyFindValue{Target: key[:], RecType: recType, OneShotSubscribe: subscribe}
 	t0 := time.Now()
-	dec, meta, err := n.sendAndWait(ctx, peer, hdr, body, protocol.MsgFindValueResp)
+	dec, meta, err := n.sendAndWait(ctx, knownID, peer, hdr, body, protocol.MsgFindValueResp)
 	if err != nil {
-		if id, ok := n.lookupPeerID(peer); ok && !meta.viaQUIC {
-			// Penalise the address family actually used for the attempt (meta.dialAddr),
-			// not necessarily the caller's stable addr hint.
-			failAddr := meta.dialAddr
-			if failAddr == nil {
-				failAddr = peer
-			}
-			n.recordFailure(id, failAddr)
-		}
+		n.recordRPCFailure(knownID, peer, meta)
 		return nil, nil, err
 	}
 	peerNID := a2al.NodeIDFromAddress(dec.SenderAddr)
 	n.recordSuccess(peerNID, successDialAddr(peer, meta), time.Since(t0))
 	br := dec.Body.(*protocol.BodyFindValueResp)
-	n.notifyObserved(peerNID, br.ObservedAddr)
+	if !meta.viaNonMainQUIC {
+		n.notifyObserved(peerNID, br.ObservedAddr)
+	}
 	var out []protocol.SignedRecord
 	if len(br.Records) > 0 {
 		out = append(out, br.Records...)
@@ -3097,8 +3196,9 @@ func (n *Node) HandleReadRequest(raw []byte) []byte {
 		target := dec.Body.(*protocol.BodyFindNode).Target
 		var tid a2al.NodeID
 		copy(tid[:], target)
+		askerID := a2al.NodeIDFromAddress(dec.SenderAddr)
 		resp := &protocol.BodyFindNodeResp{
-			Nodes: n.tabNearestHealthy(tid, routing.K),
+			Nodes: n.selectIntroNodes(tid, askerID, nil, routing.K),
 		}
 		// Trim to wire-size limit (same guard as onFindNode).
 		for len(resp.Nodes) > 1 {
@@ -3113,11 +3213,12 @@ func (n *Node) HandleReadRequest(raw []byte) []byte {
 		body := dec.Body.(*protocol.BodyFindValue)
 		var tid a2al.NodeID
 		copy(tid[:], body.Target)
+		askerID := a2al.NodeIDFromAddress(dec.SenderAddr)
 		now := time.Now()
 		records := n.store.GetAll(tid, body.RecType, now)
 		best := n.store.Get(tid, now)
 		resp := &protocol.BodyFindValueResp{
-			Nodes:   n.tabNearestHealthy(tid, routing.K),
+			Nodes:   n.selectIntroNodes(tid, askerID, nil, routing.K),
 			Records: records,
 		}
 		if best != nil && len(records) == 0 && (body.RecType == 0 || best.RecType == body.RecType) {
@@ -3186,4 +3287,3 @@ func (n *Node) buildSignedReply(req *protocol.DecodedMessage, msgType uint8, bod
 	}
 	return raw
 }
-

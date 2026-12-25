@@ -115,8 +115,7 @@ func (n *Node) publicStableDialAddr(id a2al.NodeID, v6 bool) net.Addr {
 			return pa.v4.anchor
 		}
 	}
-	if addr := n.advertisedStableAddr(id, v6); addr != nil &&
-		!isNeverDialableUDP(addr) && (!isScopeLocalUDP(addr) || n.hasVerifiedLiveAddr(id, addr)) {
+	if addr := n.advertisedStableAddr(id, v6); isRoutableUDP(addr) {
 		return addr
 	}
 	if addr, ok := n.lookupPeerHealthAware(id); ok {

@@ -263,7 +263,17 @@ func (n *Node) OnPunchComplete(nodeID a2al.NodeID, peerLogicalAddr a2al.Address,
 		pa.fallback = peerNetAddr
 	}
 	n.peerMu.Unlock()
-	n.addrToID.Store(peerNetAddr.String(), nodeID)
+	if _, ok := peerNetAddr.(*net.UDPAddr); ok {
+		if isDirect {
+			n.storeAddrToID(peerNetAddr, nodeID, rankVerified)
+		} else {
+			// Ephemeral prflx punch ports have a short NAT lifetime; do not weld
+			// the reverse index at rankVerified.
+			n.storeAddrToID(peerNetAddr, nodeID, rankHearsay)
+		}
+	} else {
+		n.storeAddrToID(peerNetAddr, nodeID, rankVerified)
+	}
 
 	// Phase 5: exchange routing info with the newly-reachable peer.
 	go n.exchangeAfterPunch(nodeID, peerNetAddr)
@@ -291,7 +301,7 @@ func firstEndpointAddrForFamily(er *protocol.EndpointRecord, peer *net.UDPAddr) 
 	for _, e := range er.Endpoints {
 		if len(e) > 7 && e[:7] == "quic://" {
 			ua, err := net.ResolveUDPAddr("udp", e[7:])
-			if err != nil {
+			if err != nil || !isRoutableUDP(ua) {
 				continue
 			}
 			if (ua.IP.To4() != nil) == wantV4 {

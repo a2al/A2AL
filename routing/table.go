@@ -568,6 +568,44 @@ func (t *Table) DebugPeerRows() []PeerDebugRow {
 	return out
 }
 
+// IntroSample is an immutable read-only snapshot of one main-bucket entry
+// (excluding pending lists and self) used by the dht layer when scoring peers
+// to introduce in FIND_NODE / FIND_VALUE responses.
+type IntroSample struct {
+	Info       protocol.NodeInfo
+	VerifiedAt time.Time
+}
+
+// IntroSamples returns an immutable snapshot of all distinct main-bucket peers
+// (excluding pending lists and self). Caller must serialize table access.
+func (t *Table) IntroSamples() []IntroSample {
+	var out []IntroSample
+	seen := make(map[string]struct{})
+	for bi := range t.b {
+		for _, entry := range t.b[bi].nodes {
+			node := entry.info
+			if len(node.NodeID) != len(t.self) {
+				continue
+			}
+			var nid a2al.NodeID
+			copy(nid[:], node.NodeID)
+			if nid == t.self {
+				continue
+			}
+			key := string(node.NodeID)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, IntroSample{
+				Info:       cloneNodeInfo(node),
+				VerifiedAt: entry.meta.VerifiedAt,
+			})
+		}
+	}
+	return out
+}
+
 // NetSizeSample is a read-only snapshot of one main-bucket entry used by the
 // dht package's display network-size estimator. Pending hearsay entries are
 // intentionally excluded.

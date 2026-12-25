@@ -67,6 +67,51 @@ func isScopeLocalUDP(addr net.Addr) bool {
 	return u.IP.IsLoopback() || u.IP.IsLinkLocalUnicast()
 }
 
+// isRoutableUDP reports UDP addresses valid as cross-host DHT coordinates
+// (public WAN, RFC1918 private LAN, and IPv6 ULA such as Tailscale). It rejects
+// never-dialable addresses (port 0, port 9 discard, unspecified, multicast) and
+// scope-local addresses (loopback, fe80::).
+func isRoutableUDP(addr net.Addr) bool {
+	u := udpAddrOf(addr)
+	if u == nil {
+		return false
+	}
+	return !isNeverDialableUDP(u) && !isScopeLocalUDP(u)
+}
+
+// canIntroduceUDP reports whether cand may be included in a FIND_NODE /
+// FIND_VALUE response sent to asker.
+//
+//   - Non-UDP askers (MemTransport in unit tests): only reject discard port 9
+//     so synthetic 127.0.0.1:0 test contacts remain usable.
+//   - UDP askers and signaling-proxy askers (asker == nil): never introduce
+//     never-dialable coordinates; allow all routable coordinates (public,
+//     RFC1918, IPv6 ULA); scope-match loopback → loopback and fe80:: → fe80::.
+func canIntroduceUDP(cand *net.UDPAddr, asker net.Addr) bool {
+	if asker != nil {
+		if _, isUDP := asker.(*net.UDPAddr); !isUDP {
+			return cand == nil || cand.Port != discardPort
+		}
+	}
+	if cand == nil || isNeverDialableUDP(cand) {
+		return false
+	}
+	if isRoutableUDP(cand) {
+		return true
+	}
+	askerUDP := udpAddrOf(asker)
+	if askerUDP == nil || askerUDP.IP == nil {
+		return false
+	}
+	if cand.IP.IsLoopback() {
+		return askerUDP.IP.IsLoopback()
+	}
+	if cand.IP.IsLinkLocalUnicast() {
+		return askerUDP.IP.IsLinkLocalUnicast()
+	}
+	return false
+}
+
 // stableDialOK reports whether addr may be used for outbound control-plane dial
 // given this family's stored evidence. Hearsay/declared scope-local is not a path.
 func stableDialOK(addr *net.UDPAddr, fa *familyAddrs) bool {
@@ -99,7 +144,7 @@ type familyAddrs struct {
 }
 
 func (fa *familyAddrs) tryAnchor(addr *net.UDPAddr) bool {
-	if addr == nil || isNeverDialableUDP(addr) || isScopeLocalUDP(addr) {
+	if !isRoutableUDP(addr) {
 		return false
 	}
 	fa.anchor = cloneUDPAddr(addr)
@@ -110,7 +155,7 @@ func (fa *familyAddrs) tryLive(addr *net.UDPAddr, rank addrRank) bool {
 	if addr == nil || rank < rankHearsay || isNeverDialableUDP(addr) {
 		return false
 	}
-	if isScopeLocalUDP(addr) && rank < rankVerified {
+	if rank < rankVerified && !isRoutableUDP(addr) {
 		return false
 	}
 	if fa.live != nil && rank < fa.liveRank {
@@ -182,7 +227,7 @@ func (fa *familyAddrs) bestStable() *net.UDPAddr {
 // Hearsay live (rankHearsay, e.g. absorbed from a FIND_NODE response but never
 // directly tested) is intentionally excluded to prevent cold-start churn.
 func (fa *familyAddrs) hasSolidEvidence() bool {
-	if fa.anchor != nil && !isNeverDialableUDP(fa.anchor) && !isScopeLocalUDP(fa.anchor) {
+	if isRoutableUDP(fa.anchor) {
 		return true
 	}
 	return fa.live != nil && fa.liveRank >= rankVerified &&

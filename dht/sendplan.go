@@ -33,9 +33,10 @@ type sendPlan struct {
 // deliverMeta describes how the most recent deliver attempt was sent. Callers
 // use viaQUIC to avoid penalising UDP health when a QUIC-only attempt fails.
 type deliverMeta struct {
-	viaQUIC  bool
-	dialAddr net.Addr
-	reason   string // outboundPlan reason; attached to RPC failure logs for troubleshooting
+	viaQUIC        bool
+	viaNonMainQUIC bool
+	dialAddr       net.Addr
+	reason         string // outboundPlan reason; attached to RPC failure logs for troubleshooting
 
 	// senderAddr is the responder's cryptographically-verified Address, set by
 	// RPC wrappers (e.g. StoreAt) from dec.SenderAddr on success. NodeID is a
@@ -43,6 +44,22 @@ type deliverMeta struct {
 	// has NodeID, Address cannot be recovered — it must be threaded through
 	// here at the point of decode, not reconstructed later.
 	senderAddr a2al.Address
+}
+
+// mainSocketPunchTransport is an optional extension of PunchTransport reporting
+// whether the active Mode B connection for nodeID rides on the host's main
+// UDP/QUIC mux socket (e.g. DCUtR punch) rather than a separate ephemeral
+// socket (e.g. pion/ice). When implemented, observed_addr replies received over
+// non-main-socket connections are not fed into the main socket's natsense.
+type mainSocketPunchTransport interface {
+	IsMainSocketConn(nodeID a2al.NodeID) bool
+}
+
+func (n *Node) isMainSocketPunchConn(nodeID a2al.NodeID) bool {
+	if c, ok := n.punch.(mainSocketPunchTransport); ok {
+		return c.IsMainSocketConn(nodeID)
+	}
+	return true
 }
 
 // DialAddr is the UDP address actually used for the last deliver attempt.
@@ -93,7 +110,7 @@ func (n *Node) outboundPlan(peerID a2al.NodeID, addrHint net.Addr, warm bool) se
 			return sendPlan{transport: sendTransportUDP, addr: addr, reason: "l0_public_anchor"}
 		}
 		// Public-capable peer without a resolvable anchor: fall through to
-		// L0 health-aware / stable selection below.
+		// direct-UDP health-aware / stable selection below.
 	} else if addr, ok := n.freshLastInboundForFamily(peerID, v6); ok && !n.skipColdForPeer(peerID, addr) && !n.isUnusableControlPlaneReachAddr(addr) {
 		return sendPlan{transport: sendTransportUDP, addr: addr, reason: "last_inbound"}
 	}
@@ -116,18 +133,24 @@ func (n *Node) deliver(ctx context.Context, peerID a2al.NodeID, addrHint net.Add
 
 	if peerID == (a2al.NodeID{}) {
 		meta.dialAddr = addrHint
-		return meta, n.sendToOrFallbackLegacy(ctx, addrHint, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, a2al.NodeID{}, addrHint, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 	}
 
 	// Data-plane QUIC, if live, still wins over any UDP memory/hint.
 	if n.learnedPathFirst.Load() && n.punch != nil && n.punch.HasConn(peerID) {
+		onMain := n.isMainSocketPunchConn(peerID)
 		meta.viaQUIC = true
+		meta.viaNonMainQUIC = !onMain
 		meta.reason = "has_conn"
 		sent, err := n.punch.SendTo(ctx, peerID, raw)
 		if sent {
 			return meta, err
 		}
 		meta.viaQUIC = false
+		meta.viaNonMainQUIC = false
 	}
 
 	// Send: caller already chose a concrete control-plane address. Do not
@@ -135,12 +158,18 @@ func (n *Node) deliver(ctx context.Context, peerID a2al.NodeID, addrHint net.Add
 	if n.usableExplicitHint(peerID, addrHint) {
 		meta.dialAddr = addrHint
 		meta.reason = "l0_explicit_hint"
-		return meta, n.sendToOrFallbackLegacy(ctx, addrHint, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, peerID, addrHint, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 	}
 
 	if !n.learnedPathFirst.Load() {
 		meta.dialAddr = n.legacyDialAddr(peerID, addrHint)
-		return meta, n.sendToOrFallbackLegacy(ctx, meta.dialAddr, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, peerID, meta.dialAddr, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 	}
 
 	plan := n.outboundPlan(peerID, addrHint, false)
@@ -149,19 +178,25 @@ func (n *Node) deliver(ctx context.Context, peerID a2al.NodeID, addrHint net.Add
 
 	switch plan.transport {
 	case sendTransportQUIC:
-		meta.viaQUIC = true
 		if n.punch != nil {
+			onMain := n.isMainSocketPunchConn(peerID)
+			meta.viaQUIC = true
+			meta.viaNonMainQUIC = !onMain
 			sent, err := n.punch.SendTo(ctx, peerID, raw)
 			if sent {
 				return meta, err
 			}
 		}
 		// HasConn/SendTo race: pool dropped between plan and send. Fall back to
-		// L0 in the same attempt so the RPC is not aborted (sendAndWait only
+		// direct-UDP in the same attempt so the RPC is not aborted (sendAndWait only
 		// retries on timeout, not on deliver error).
 		meta.viaQUIC = false
+		meta.viaNonMainQUIC = false
 		meta.dialAddr = n.legacyDialAddr(peerID, addrHint)
-		return meta, n.sendToOrFallbackLegacy(ctx, meta.dialAddr, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, peerID, meta.dialAddr, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 
 	case sendTransportUDP:
 		addr := plan.addr
@@ -175,18 +210,27 @@ func (n *Node) deliver(ctx context.Context, peerID a2al.NodeID, addrHint net.Add
 		if plan.reason == "last_inbound" {
 			return meta, n.tr.Send(addr, raw)
 		}
-		return meta, n.sendToOrFallbackLegacy(ctx, addr, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, peerID, addr, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 
 	case sendTransportDeferICE:
 		if er := n.lookupEndpointRecord(peerID); er != nil {
 			n.triggerPunch(peerID, er, PunchPriorityLowest)
 		}
 		meta.dialAddr = n.legacyDialAddr(peerID, addrHint)
-		return meta, n.sendToOrFallbackLegacy(ctx, meta.dialAddr, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, peerID, meta.dialAddr, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 
 	default:
 		meta.dialAddr = n.legacyDialAddr(peerID, addrHint)
-		return meta, n.sendToOrFallbackLegacy(ctx, meta.dialAddr, raw)
+		viaQUIC, onMain, err := n.sendToOrFallbackForID(ctx, peerID, meta.dialAddr, raw)
+		meta.viaQUIC = viaQUIC
+		meta.viaNonMainQUIC = viaQUIC && !onMain
+		return meta, err
 	}
 }
 
@@ -323,20 +367,34 @@ func addrsEqual(a, b *net.UDPAddr) bool {
 	return a.Port == b.Port && a.IP.Equal(b.IP) && a.Zone == b.Zone
 }
 
-// sendToOrFallbackLegacy is the legacy blind-send path. It preserves
-// the pre-v2 sendToOrFallback behaviour: HasConn-by-addr lookup then UDP.
+// sendToOrFallbackLegacy is the direct-UDP blind-send path for bare
+// addresses (peerID == 0): HasConn-by-addr lookup then UDP.
 func (n *Node) sendToOrFallbackLegacy(ctx context.Context, to net.Addr, raw []byte) error {
-	if n.punch != nil && to != nil {
-		if nid, ok := n.lookupPeerID(to); ok {
+	_, _, err := n.sendToOrFallbackForID(ctx, a2al.NodeID{}, to, raw)
+	return err
+}
+
+// sendToOrFallbackForID tries Mode B QUIC delivery for peerID (falling back to
+// lookupPeerID(to) ONLY when peerID is zero) and otherwise sends plain UDP to
+// to. Keeping non-zero peerID authoritative prevents a dial to a hearsay ghost
+// from hijacking another NodeID's Mode B tunnel via a collided addrToID entry.
+func (n *Node) sendToOrFallbackForID(ctx context.Context, peerID a2al.NodeID, to net.Addr, raw []byte) (bool, bool, error) {
+	if n.punch != nil {
+		nid := peerID
+		if nid == (a2al.NodeID{}) && to != nil {
+			nid, _ = n.lookupPeerID(to)
+		}
+		if nid != (a2al.NodeID{}) {
+			onMain := n.isMainSocketPunchConn(nid)
 			if sent, err := n.punch.SendTo(ctx, nid, raw); sent {
-				return err
+				return true, onMain, err
 			}
 		}
 	}
 	if to == nil {
-		return nil
+		return false, true, nil
 	}
-	return n.tr.Send(to, raw)
+	return false, true, n.tr.Send(to, raw)
 }
 
 // SetLearnedPathFirst toggles learned-path outbound selection at runtime (tests / rollout).

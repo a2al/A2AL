@@ -26,18 +26,18 @@ const replicaV6OnlyDirectCap = nRep / 2 // 4 out of 8
 
 // Replication strategy parameters (节点行为策略 §2 and §3).
 const (
-	nRep              = 8                // soft replication target N_rep
-	repHardCap        = routing.K        // hard cap = K = 16
-	probeInitDelay    = 30 * time.Second // Unknown node: initial probe interval
+	nRep           = 8                // soft replication target N_rep
+	repHardCap     = routing.K        // hard cap = K = 16
+	probeInitDelay = 30 * time.Second // Unknown node: initial probe interval
 	// pathCacheSoftTTL is the node-local expiry for path-cached sovereign records
 	// when the publisher cannot be reached to confirm the node is in repSet.
 	// Aligned to 4× probeInitDelay so it fits naturally in the health-probe cycle.
-	pathCacheSoftTTL = 4 * probeInitDelay // = 2 minutes
-	probeMaxDelay     = 1 * time.Hour    // Good node: ceiling; in practice StoreAt (every 30 min) contacts the node first
-	probeBadDelay     = 30 * time.Minute // Bad node: grace window before eviction
-	probeTickInterval  = 15 * time.Second // health probe loop wake-up interval
-	replChBuf          = 64               // replication task channel buffer
-	gapFillPunchBudget = 2                // max new ICE attempts per gap-fill cycle
+	pathCacheSoftTTL   = 4 * probeInitDelay // = 2 minutes
+	probeMaxDelay      = 1 * time.Hour      // Good node: ceiling; in practice StoreAt (every 30 min) contacts the node first
+	probeBadDelay      = 30 * time.Minute   // Bad node: grace window before eviction
+	probeTickInterval  = 15 * time.Second   // health probe loop wake-up interval
+	replChBuf          = 64                 // replication task channel buffer
+	gapFillPunchBudget = 2                  // max new ICE attempts per gap-fill cycle
 
 	// epPrefetchFailCountCap is the maximum failCount stored in epPrefetchNegEntry.
 	// probeInitDelay << epPrefetchFailCountCap must exceed probeBadDelay so the
@@ -57,9 +57,9 @@ type repKey struct {
 type repNodeEntry struct {
 	nodeID         a2al.NodeID
 	confirmedAt    time.Time
-	confirmedSeq   uint64        // Seq of the last record this node confirmed holding (0 = unknown)
+	confirmedSeq   uint64 // Seq of the last record this node confirmed holding (0 = unknown)
 	failCount      int
-	badSince       time.Time     // non-zero: node is in 30-min grace window before eviction
+	badSince       time.Time // non-zero: node is in 30-min grace window before eviction
 	nextProbeAt    time.Time
 	nextProbeDelay time.Duration // current exponential back-off interval
 	probeDeferred  bool          // one-shot: recently-confirmed node already used its extra retry
@@ -80,11 +80,11 @@ type repNodeEntry struct {
 
 // repSet tracks confirmed remote replicas for one (storeKey, publisher) pair.
 type repSet struct {
-	mu          sync.Mutex
-	storeKey    a2al.NodeID
-	rec         protocol.SignedRecord
-	nodes       map[string]*repNodeEntry // nodeIDKey(id) → entry
-	renewEpoch time.Time // set to cycleStart after each renewBackground completes; active = confirmedAt.After(renewEpoch)
+	mu         sync.Mutex
+	storeKey   a2al.NodeID
+	rec        protocol.SignedRecord
+	nodes      map[string]*repNodeEntry // nodeIDKey(id) → entry
+	renewEpoch time.Time                // set to cycleStart after each renewBackground completes; active = confirmedAt.After(renewEpoch)
 }
 
 // replTask is a work item for the replication maintainer (过程二).
@@ -241,7 +241,7 @@ func (n *Node) processReplTask(ctx context.Context, task replTask) {
 // written to the local store.  Updates (or creates) the repSet, then spawns
 // renewBackground (FindNode + StoreAt to best reachable nodes).
 //
-//防重入: if a renewBackground goroutine is already running for rk, the new
+// 防重入: if a renewBackground goroutine is already running for rk, the new
 // call updates rs.rec in place (the running goroutine will pick up the latest
 // record) and returns immediately.  The caller's record is guaranteed to be
 // pushed on the next TTL/2 republish cycle if the current run completes first.
@@ -544,7 +544,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 		}
 
 		pctx, cancel := context.WithTimeout(ctx, queryPeerTimeout)
-		stored, _, meta, reason, err := n.StoreAt(pctx, addr, rk.storeKey, rec)
+		stored, _, meta, reason, err := n.storeAtForID(pctx, id, addr, rk.storeKey, rec)
 		cancel()
 		if err != nil {
 			dial := meta.dialAddr
@@ -564,7 +564,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 				v6, _ := addrIsV6(addr)
 				if fallback := n.publicStableDialAddr(id, v6); fallback != nil && fallback.String() != addr.String() {
 					pctx2, cancel2 := context.WithTimeout(ctx, queryPeerTimeout)
-					stored, _, meta, reason, err = n.StoreAt(pctx2, fallback, rk.storeKey, rec)
+					stored, _, meta, reason, err = n.storeAtForID(pctx2, id, fallback, rk.storeKey, rec)
 					cancel2()
 					if err != nil {
 						fdial := meta.dialAddr
@@ -588,7 +588,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 				if curOK {
 					if altAddr := n.publicStableDialAddr(id, !curV6); altAddr != nil && altAddr.String() != addr.String() {
 						pctx3, cancel3 := context.WithTimeout(ctx, queryPeerTimeout)
-						stored, _, meta, reason, err = n.StoreAt(pctx3, altAddr, rk.storeKey, rec)
+						stored, _, meta, reason, err = n.storeAtForID(pctx3, id, altAddr, rk.storeKey, rec)
 						cancel3()
 						if err != nil {
 							n.log.Debug("replication StoreAt failed (alt-family fallback)",
@@ -604,7 +604,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 				continue
 			}
 		}
-	if !stored {
+		if !stored {
 			// The peer is reachable but rejected the record.  Classify by reason:
 			//   RecordInvalid — the record itself was bad (peer is healthy).
 			//     Do not remove from repSet; the concurrent fresh-record publish
@@ -650,7 +650,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 			e.badSince = time.Time{}
 			e.probeDeferred = false
 			e.isPunched = punched // refresh in case the node was promoted from punched
-			e.isV6Only = v6Only  // refresh; peer may have gained/lost v4 address
+			e.isV6Only = v6Only   // refresh; peer may have gained/lost v4 address
 		} else {
 			rs.nodes[k] = &repNodeEntry{
 				nodeID:         id,
@@ -1217,12 +1217,13 @@ type repProbeExecOutcome struct {
 // during one heartbeat.
 //
 // State machine (Fix 2):
-//   Unknown/recovering:  failCount < badHealthThreshold → fast retry at probeInitDelay
-//   Newly bad:           failCount reaches threshold → set badSince, schedule retry at
-//                        probeBadDelay (30 min), proactively signal 过程二 to find a
-//                        replacement while the bad node has its grace window.
-//   Persistently bad:    badSince set AND probe fails again → evict, signal 过程二.
-//   Recovery:            any success clears failCount and badSince; back-off advances.
+//
+//	Unknown/recovering:  failCount < badHealthThreshold → fast retry at probeInitDelay
+//	Newly bad:           failCount reaches threshold → set badSince, schedule retry at
+//	                     probeBadDelay (30 min), proactively signal 过程二 to find a
+//	                     replacement while the bad node has its grace window.
+//	Persistently bad:    badSince set AND probe fails again → evict, signal 过程二.
+//	Recovery:            any success clears failCount and badSince; back-off advances.
 //
 // Fix 7: rs.mu is always released before calling enqueueReplication to avoid
 // holding the lock while touching the channel.
@@ -1274,13 +1275,13 @@ func (n *Node) execRepProbe(ctx context.Context, id a2al.NodeID) repProbeExecOut
 
 	pctx, cancel := context.WithTimeout(ctx, queryPeerTimeout)
 	// n.log.Debug("replication probe: ping", "nodeID", id, "profile", profile, "addr", probeAddr, "ice_skip", out.probeSkip)
-	_, err := n.PingIdentity(pctx, probeAddr)
+	_, err := n.pingIdentityForID(pctx, id, probeAddr)
 	cancel()
 	if err != nil {
-		// PingIdentity called recordFailure internally (penalty++, backoff
-		// extended).  Since this is a dedicated health probe — not a "real"
-		// communication — undo the increment and halve the remaining back-off
-		// instead of growing it, giving the node a chance to recover.
+		// pingIdentityForID called recordFailure internally on id (penalty++,
+		// backoff extended). Since this is a dedicated health probe — not a
+		// "real" communication — undo the increment and halve the remaining
+		// back-off instead of growing it, giving the node a chance to recover.
 		n.recordProbeFailure(id, probeAddr)
 	}
 	out.err = err
@@ -1404,13 +1405,13 @@ func (n *Node) applyRepProbeOutcome(ctx context.Context, rk repKey, rs *repSet, 
 //     there is no signal URL — either way another FindRecords adds nothing.
 //  3. Negative cache (epPrefetchNeg): skip nodes whose recent FindRecords
 //     failed, with two suppression tiers:
-//       - ErrNoMatchingRecords (confirmed absent): probeBadDelay (30 min).
-//         The network was queried and truly has no endpoint record; retrying
-//         sooner is wasteful.
-//       - Other error (timeout, network hiccup): exponential back-off from
-//         probeInitDelay (30 s), doubling each consecutive failure, capped at
-//         probeBadDelay.  A single transient failure retries within ~60 s;
-//         persistent failures converge to the same 30-min window.
+//     - ErrNoMatchingRecords (confirmed absent): probeBadDelay (30 min).
+//     The network was queried and truly has no endpoint record; retrying
+//     sooner is wasteful.
+//     - Other error (timeout, network hiccup): exponential back-off from
+//     probeInitDelay (30 s), doubling each consecutive failure, capped at
+//     probeBadDelay.  A single transient failure retries within ~60 s;
+//     persistent failures converge to the same 30-min window.
 //     Entries are invalidated immediately when an endpoint record for the same
 //     nodeID is written to the local store via any path (LocalStorePut), so a
 //     node discovered through Resolve, Connect, or a push cannot remain

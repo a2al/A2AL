@@ -372,7 +372,7 @@ func (q *Query) runIterQuery(
 		if findValue {
 			// subscribe=true only in AggregateRecords mode (hitThreshold==0): request
 			// the peer to push future records via MsgDHTPush when they become available.
-			recs, nodes, rpcErr := n.FindValueWithNodes(pctx, addr, target, recType, hitThreshold == 0)
+			recs, nodes, rpcErr := n.findValueWithNodesForID(pctx, id, addr, target, recType, hitThreshold == 0)
 			base.rtt = time.Since(t0)
 			if rpcErr != nil {
 				// Phase 6 (查询引擎, Lowest): bad-track RPC failure → speculative punch.
@@ -388,7 +388,7 @@ func (q *Query) runIterQuery(
 			base.recs, base.nodes, base.from = recs, nodes, id
 			resultCh <- base
 		} else {
-			nodes, rpcErr := n.FindNode(pctx, addr, target)
+			nodes, rpcErr := n.findNodeForID(pctx, id, addr, target)
 			base.rtt = time.Since(t0)
 			if rpcErr != nil {
 				// Phase 6 (查询引擎, Lowest): bad-track RPC failure → speculative punch.
@@ -660,7 +660,7 @@ mainLoop:
 				return
 			}
 			for _, rec := range recs {
-				_, _, _, _, _ = n.StoreAt(pctx, addr, target, rec)
+				_, _, _, _, _ = n.storeAtForID(pctx, pcID, addr, target, rec)
 			}
 		}()
 	}

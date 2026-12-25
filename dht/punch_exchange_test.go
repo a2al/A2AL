@@ -4,7 +4,9 @@
 package dht
 
 import (
+	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -236,5 +238,106 @@ func TestTriggerStoreAfterPunch_fullBothTracks(t *testing.T) {
 		t.Error("triggerStoreAfterPunch must NOT enqueue when both tracks are at nRep capacity")
 	default:
 		// expected: no task enqueued
+	}
+}
+
+type mainSocketFakePunch struct {
+	*FakePunchTransport
+	onMain atomic.Bool
+}
+
+func (m *mainSocketFakePunch) IsMainSocketConn(a2al.NodeID) bool {
+	return m.onMain.Load()
+}
+
+// TestObservedAddrGatedByMainSocketPunchConn verifies that Mode B DHT RPCs
+// routed over a non-main-socket QUIC connection (e.g. pion/ice ephemeral UDP
+// socket) do NOT feed observed_addr into OnObservedAddr / PeerIdentity, while
+// main-socket Mode B connections (DCUtR punch) continue to report observed_addr.
+func TestObservedAddrGatedByMainSocketPunchConn(t *testing.T) {
+	netw := transport.NewMemNetwork()
+	trA, err := netw.NewTransport("obs-gate-A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trB, err := netw.NewTransport("obs-gate-B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer trA.Close()
+	defer trB.Close()
+
+	ksA, ksB := newMemKS(t), newMemKS(t)
+	nidA := a2al.NodeIDFromAddress(ksA.addr)
+	nidB := a2al.NodeIDFromAddress(ksB.addr)
+
+	punchNet := NewFakePunchNetwork()
+	ptA := &mainSocketFakePunch{FakePunchTransport: punchNet.NewTransport(nidA, trA.LocalAddr())}
+	ptB := punchNet.NewTransport(nidB, trB.LocalAddr())
+
+	var observedCount atomic.Int32
+	nodeA, err := NewNode(Config{
+		Transport:      trA,
+		Keystore:       ksA,
+		PunchTransport: ptA,
+		OnObservedAddr: func(_ a2al.NodeID, _ []byte) {
+			observedCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeB, err := NewNode(Config{
+		Transport:      trB,
+		Keystore:       ksB,
+		PunchTransport: ptB,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptA.Bind(nodeA)
+	ptB.Bind(nodeB)
+	nodeA.Start()
+	nodeB.Start()
+	defer nodeA.Close()
+	defer nodeB.Close()
+
+	// FakePunchTransport.HasConn is already true once both sides are bound.
+	nodeA.BindPeerAddr(nidB, trB.LocalAddr())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Non-main-socket (pion/ice ephemeral UDP socket): must NOT notifyObserved.
+	ptA.onMain.Store(false)
+	pi, err := nodeA.pingIdentityForID(ctx, nidB, trB.LocalAddr())
+	if err != nil {
+		t.Fatalf("pingIdentityForID (non-main): %v", err)
+	}
+	if len(pi.ObservedWire) != 0 {
+		t.Fatalf("non-main-socket PingIdentity returned ObservedWire=%x, want empty", pi.ObservedWire)
+	}
+	if _, err := nodeA.findNodeForID(ctx, nidB, trB.LocalAddr(), nidA); err != nil {
+		t.Fatalf("findNodeForID (non-main): %v", err)
+	}
+	if _, _, err := nodeA.findValueWithNodesForID(ctx, nidB, trB.LocalAddr(), nidA, 0, false); err != nil {
+		t.Fatalf("findValueWithNodesForID (non-main): %v", err)
+	}
+	nodeA.exchangeAfterPunch(nidB, trB.LocalAddr())
+	if got := observedCount.Load(); got != 0 {
+		t.Fatalf("non-main-socket QUIC RPCs invoked OnObservedAddr %d times, want 0", got)
+	}
+
+	// 2. Main-socket (DCUtR punch): MUST still notifyObserved and return ObservedWire.
+	ptA.onMain.Store(true)
+	pi2, err := nodeA.pingIdentityForID(ctx, nidB, trB.LocalAddr())
+	if err != nil {
+		t.Fatalf("pingIdentityForID (main): %v", err)
+	}
+	if len(pi2.ObservedWire) == 0 {
+		t.Fatal("main-socket PingIdentity returned empty ObservedWire, want non-empty")
+	}
+	if got := observedCount.Load(); got == 0 {
+		t.Fatal("main-socket PingIdentity did not invoke OnObservedAddr")
 	}
 }

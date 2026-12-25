@@ -56,7 +56,7 @@ func (n *Node) exchangeAfterPunch(nodeID a2al.NodeID, peerAddr net.Addr) {
 	defer cancel()
 
 	// ── Step 1: 路由拓扑 (mandatory) ─────────────────────────────────────
-	nodes, err := n.FindNode(ctx, peerAddr, n.nid)
+	nodes, err := n.findNodeForID(ctx, nodeID, peerAddr, n.nid)
 	if err != nil {
 		n.log.Debug("punch exchange: FindNode failed", "peer", nodeID, "err", err)
 		return
@@ -85,7 +85,7 @@ func (n *Node) exchangeAfterPunch(nodeID a2al.NodeID, peerAddr net.Addr) {
 	// Concurrently, the peer's own exchangeAfterPunch also Pings us; our PONG
 	// will carry our observation of the peer's external address.
 	// Both sides learn their external IP:port from the other — free STUN.
-	if pi, pingErr := n.PingIdentity(ctx, peerAddr); pingErr == nil && pi != nil {
+	if pi, pingErr := n.pingIdentityForID(ctx, nodeID, peerAddr); pingErr == nil && pi != nil && len(pi.ObservedWire) > 0 {
 		n.notifyObserved(nodeID, pi.ObservedWire)
 		n.log.Debug("punch exchange: observed_addr received", "peer", nodeID,
 			"observed_len", len(pi.ObservedWire))
