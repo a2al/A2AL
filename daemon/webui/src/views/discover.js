@@ -1,4 +1,19 @@
-import { esc, shortAid, aidExpandHTML, toggleAidExpand, setLoading, base64ToUtf8, aliasOf, setAliasOf, ensureAlias, nextUniqueDefaultAlias } from '../util.js';
+import {
+  esc,
+  shortAid,
+  aidExpandHTML,
+  toggleAidExpand,
+  setLoading,
+  base64ToUtf8,
+  aliasOf,
+  setAliasOf,
+  ensureAlias,
+  nextUniqueDefaultAlias,
+  isAccessDenied,
+  isNoInbound,
+  isInboundUnreachable,
+  isLinkReachableConnectError,
+} from '../util.js';
 import { loadFavs, addFav, removeFav, isFaved } from './favorites.js';
 import { QR_ICON_SVG, openQrModal } from '../qr.js';
 
@@ -12,10 +27,6 @@ const NAT_TYPE_KEYS = {
 function natLabel(t, n) {
   if (n == null) return '—';
   return t(NAT_TYPE_KEYS[n] ?? 'node.nat.unknown');
-}
-
-function isAccessDenied(e) {
-  return e && (e.status === 403 || /access denied/i.test(e.message || ''));
 }
 
 function accessRetryHTML(t, requesterAid) {
@@ -38,6 +49,12 @@ function actionFailHTML(e, t, requesterAid, opts) {
   }
   if (isAccessDenied(e)) {
     return accessRetryHTML(t, requesterAid);
+  }
+  if (isNoInbound(e)) {
+    return `<p style="color:var(--error);margin:0">${esc(t('connect.no_inbound'))}</p><p class="muted" style="margin:.2rem 0 0;font-size:.83rem">${esc(t('connect.no_inbound_hint'))}</p>`;
+  }
+  if (isInboundUnreachable(e)) {
+    return `<p style="color:var(--error);margin:0">${esc(t('connect.inbound_unreachable'))}</p><p class="muted" style="margin:.2rem 0 0;font-size:.83rem">${esc(t('connect.inbound_unreachable_hint'))}</p>`;
   }
   const is412 = e.status === 412;
   return `<p style="color:var(--error);margin:0">${esc(is412 ? t('connect.no_direct_path') : t('connect.peer_offline'))}</p><p class="muted" style="margin:.2rem 0 0;font-size:.83rem">${esc(is412 ? t('connect.relay_required_hint') : t('connect.unreachable_hint'))}</p>`;
@@ -1007,7 +1024,13 @@ export async function renderDiscover(mount, ctx) {
           actionOut.querySelector('[data-rq-meta]').innerHTML =
             `<span style="color:${statusColor};font-weight:600">${r.status}</span>  &bull;  ${Math.round(performance.now() - t0)} ms${truncNote}`;
         } catch (e) {
-          actionOut.querySelector('[data-rq-out]').textContent = isAccessDenied(e) ? t('connect.access_denied') : e.message;
+          actionOut.querySelector('[data-rq-out]').textContent = isAccessDenied(e)
+            ? t('connect.access_denied')
+            : isNoInbound(e)
+              ? t('connect.no_inbound')
+              : isInboundUnreachable(e)
+                ? t('connect.inbound_unreachable')
+                : e.message;
           if (isAccessDenied(e)) {
             actionOut.querySelector('[data-rq-meta]').innerHTML = actionFailHTML(e, t, localAid || nodeAid);
             bindAccessRetry(actionOut, e, (tok) => sendReq(tok));
@@ -1066,7 +1089,7 @@ export async function renderDiscover(mount, ctx) {
         pingOut.textContent = t('discover.ping.ok', { ms: Math.round(performance.now() - t0) });
         pingOut.style.color = 'var(--success)';
       } catch (e) {
-        if (isAccessDenied(e)) {
+        if (isLinkReachableConnectError(e)) {
           pingOut.textContent = t('discover.ping.ok', { ms: Math.round(performance.now() - t0) });
           pingOut.style.color = 'var(--success)';
         } else {
@@ -1159,7 +1182,7 @@ export async function renderDiscover(mount, ctx) {
         setStatus(null, ttlValid, lastSeenStr);
         api(`/connect/${encodeURIComponent(currentAid)}`, { method: 'POST', body: '{}' })
           .then(() => { if (!queryStale(gen)) setStatus(true, ttlValid, lastSeenStr); })
-          .catch((e) => { if (!queryStale(gen)) setStatus(e.status === 412 || isAccessDenied(e) ? true : false, ttlValid, lastSeenStr); });
+          .catch((e) => { if (!queryStale(gen)) setStatus(e.status === 412 || isLinkReachableConnectError(e), ttlValid, lastSeenStr); });
         loadProfileAndServices(currentAid, gen);
       }
 

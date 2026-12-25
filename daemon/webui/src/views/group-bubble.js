@@ -1787,11 +1787,17 @@ export function openGroupBubble(ctx, agent) {
     return Math.max(0, minIdx - 1);
   }
 
+  function chatEntryKey(e) {
+    const idx = Number(e?.idx);
+    if (Number.isFinite(idx) && idx > 0) return `idx:${idx}`;
+    return `${e?.dir || ''}:${e?.epoch || 0}:${e?.seq || 0}:${e?.ts || 0}:${e?.kind || ''}:${e?.ref || ''}:${e?.body || ''}`;
+  }
+
   function mergeChat(items) {
-    const byKey = new Map(chatEntries.map((e) => [`${e.dir}:${e.seq}`, e]));
+    const byKey = new Map(chatEntries.map((e) => [chatEntryKey(e), e]));
     let dirty = false;
     for (const e of items) {
-      const k = `${e.dir}:${e.seq}`;
+      const k = chatEntryKey(e);
       const prev = byKey.get(k);
       if (!prev) {
         byKey.set(k, e);
@@ -2352,11 +2358,12 @@ function renderChatThread(entries, t, mine, peer) {
     }
     const stText = chatOutStatus(e, t, peer);
     const st = stText ? `<div class="gb-to">${esc(stText)}</div>` : '';
+    const note = e.legacy_conflict ? `<div class="gb-to">${esc(t('chat.status.legacy_conflict'))}</div>` : '';
     html += `<div class="gb-row${own ? ' own' : ''}${clustered ? ' clustered' : ''}">
       ${own ? '' : av}
       <div class="gb-col">
         ${head}
-        <div class="gb-bubble">${body}${st}</div>
+        <div class="gb-bubble">${body}${st}${note}</div>
       </div>
       ${own ? av : ''}
     </div>`;

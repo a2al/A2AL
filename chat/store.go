@@ -7,6 +7,8 @@ package chat
 
 import (
 	"bytes"
+	crand "crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -66,18 +68,23 @@ type RosterEntry struct {
 }
 
 type Rec struct {
-	Seq    uint64
-	Dir    string
-	TS     int64
-	Kind   string
-	Body   string
-	Ref    [32]byte
-	Name   string
-	Size   int64
-	Status string
-	Author a2al.Address
-	Grant  string
-	Idx    uint64 // 1-based local log index; set on Read, not stored
+	// Epoch identifies one outbound per-peer log instance (random non-zero 53-bit ID).
+	// Seq is strictly contiguous 1, 2, 3... within Epoch so receivers can detect gaps
+	// while wipe/reinstall/re-add/multi-device instances never collide.
+	Epoch          uint64
+	Seq            uint64
+	Dir            string
+	TS             int64
+	Kind           string
+	Body           string
+	Ref            [32]byte
+	Name           string
+	Size           int64
+	Status         string
+	Author         a2al.Address
+	Grant          string
+	LegacyConflict bool
+	Idx            uint64 // 1-based local log index; set on Read, not stored
 }
 
 type Store struct {
@@ -90,8 +97,10 @@ type Store struct {
 }
 
 type peerLog struct {
-	recs []Rec
-	next uint64
+	recs        []Rec
+	epoch       uint64
+	next        uint64
+	legacyEpoch bool // in-memory derived state; true for upgraded legacy logs until peer sends Epoch != 0
 }
 
 type rosterFile struct {
@@ -108,22 +117,25 @@ type rosterWire struct {
 }
 
 type logFile struct {
-	Recs []recWire `cbor:"1,keyasint"`
-	Next uint64    `cbor:"2,keyasint"`
+	Recs  []recWire `cbor:"1,keyasint"`
+	Next  uint64    `cbor:"2,keyasint"`
+	Epoch uint64    `cbor:"3,keyasint,omitempty"`
 }
 
 type recWire struct {
-	Seq    uint64 `cbor:"1,keyasint"`
-	Dir    string `cbor:"2,keyasint"`
-	TS     int64  `cbor:"3,keyasint"`
-	Kind   string `cbor:"4,keyasint"`
-	Body   string `cbor:"5,keyasint,omitempty"`
-	Ref    []byte `cbor:"6,keyasint,omitempty"`
-	Name   string `cbor:"7,keyasint,omitempty"`
-	Size   int64  `cbor:"8,keyasint,omitempty"`
-	Status string `cbor:"9,keyasint"`
-	Author []byte `cbor:"10,keyasint,omitempty"`
-	Grant  string `cbor:"11,keyasint,omitempty"`
+	Seq            uint64 `cbor:"1,keyasint"`
+	Dir            string `cbor:"2,keyasint"`
+	TS             int64  `cbor:"3,keyasint"`
+	Kind           string `cbor:"4,keyasint"`
+	Body           string `cbor:"5,keyasint,omitempty"`
+	Ref            []byte `cbor:"6,keyasint,omitempty"`
+	Name           string `cbor:"7,keyasint,omitempty"`
+	Size           int64  `cbor:"8,keyasint,omitempty"`
+	Status         string `cbor:"9,keyasint"`
+	Author         []byte `cbor:"10,keyasint,omitempty"`
+	Grant          string `cbor:"11,keyasint,omitempty"`
+	Epoch          uint64 `cbor:"12,keyasint,omitempty"`
+	LegacyConflict bool   `cbor:"13,keyasint,omitempty"`
 }
 
 func Open(dir string) (*Store, error) {
@@ -377,21 +389,43 @@ func (s *Store) CanSend(peer a2al.Address) bool {
 	return ok && (e.State == StateOutPending || e.State == StateMutual)
 }
 
-func (s *Store) AppendOut(peer a2al.Address, rec Rec) (uint64, error) {
+func newLogEpoch() (uint64, error) {
+	const maxSafe53 uint64 = (1 << 53) - 1
+	var b [8]byte
+	for {
+		if _, err := crand.Read(b[:]); err != nil {
+			return 0, err
+		}
+		if v := binary.BigEndian.Uint64(b[:]) & maxSafe53; v != 0 {
+			return v, nil
+		}
+	}
+}
+
+func (s *Store) AppendOut(peer a2al.Address, rec Rec) (Rec, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sweepLocked()
 	e, ok := s.roster[peer]
 	if !ok || (e.State != StateOutPending && e.State != StateMutual) {
-		return 0, ErrNotFriends
+		return Rec{}, ErrNotFriends
 	}
 	pl, err := s.loadLogLocked(peer)
 	if err != nil {
-		return 0, err
+		return Rec{}, err
+	}
+	if pl.epoch == 0 && !pl.legacyEpoch {
+		ep, err := newLogEpoch()
+		if err != nil {
+			return Rec{}, err
+		}
+		pl.epoch = ep
+		pl.next = 1
 	}
 	if pl.next == 0 {
 		pl.next = 1
 	}
+	rec.Epoch = pl.epoch
 	rec.Seq = pl.next
 	pl.next++
 	rec.Dir = DirOut
@@ -401,35 +435,55 @@ func (s *Store) AppendOut(peer a2al.Address, rec Rec) (uint64, error) {
 	rec.Status = StatusLocal
 	pl.recs = append(pl.recs, rec)
 	if err := s.saveLogLocked(peer, pl); err != nil {
-		return 0, err
+		return Rec{}, err
 	}
-	return rec.Seq, nil
+	return rec, nil
 }
 
-func (s *Store) AppendIn(peer a2al.Address, rec Rec) (dup bool, unreadEdge bool, err error) {
+func recSamePayload(a, b Rec) bool {
+	if a.Kind != b.Kind || a.Body != b.Body || a.Ref != b.Ref || a.Name != b.Name || a.Size != b.Size || a.Grant != b.Grant {
+		return false
+	}
+	if a.TS != 0 && b.TS != 0 && a.TS != b.TS {
+		return false
+	}
+	return true
+}
+
+func (s *Store) AppendIn(peer a2al.Address, rec Rec) (dup bool, unreadEdge bool, conflict bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	before := s.unreadLocked(peer)
 	pl, err := s.loadLogLocked(peer)
 	if err != nil {
-		return false, false, err
+		return false, false, false, err
 	}
 	author := rec.Author
 	if author == (a2al.Address{}) {
 		author = peer
 	}
+	var legacySeqHit bool
 	for _, r := range pl.recs {
-		if r.Dir != DirIn || r.Seq != rec.Seq {
+		if r.Dir != DirIn || r.Epoch != rec.Epoch || r.Seq != rec.Seq {
 			continue
 		}
 		ra := r.Author
 		if ra == (a2al.Address{}) {
 			ra = peer
 		}
-		if ra == author {
-			return true, false, nil
+		if ra != author {
+			continue
 		}
+		if rec.Epoch != 0 || rec.Seq == 0 {
+			return true, false, false, nil
+		}
+		if recSamePayload(r, rec) {
+			return true, false, false, nil
+		}
+		legacySeqHit = true
 	}
+	rec.LegacyConflict = legacySeqHit
+	conflict = legacySeqHit
 	rec.Dir = DirIn
 	rec.Status = StatusIn
 	if rec.TS == 0 {
@@ -437,13 +491,17 @@ func (s *Store) AppendIn(peer a2al.Address, rec Rec) (dup bool, unreadEdge bool,
 	}
 	pl.recs = append(pl.recs, rec)
 	if err := s.saveLogLocked(peer, pl); err != nil {
-		return false, false, err
+		pl.recs = pl.recs[:len(pl.recs)-1]
+		return false, false, false, err
+	}
+	if rec.Epoch != 0 {
+		pl.legacyEpoch = false
 	}
 	after := s.unreadLocked(peer)
-	return false, before == 0 && after > 0, nil
+	return false, before == 0 && after > 0, conflict, nil
 }
 
-func (s *Store) MarkSent(peer a2al.Address, seq uint64) error {
+func (s *Store) MarkSent(peer a2al.Address, epoch, seq uint64) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pl, err := s.loadLogLocked(peer)
@@ -451,7 +509,7 @@ func (s *Store) MarkSent(peer a2al.Address, seq uint64) error {
 		return err
 	}
 	for i := range pl.recs {
-		if pl.recs[i].Dir == DirOut && pl.recs[i].Seq == seq {
+		if pl.recs[i].Dir == DirOut && pl.recs[i].Epoch == epoch && pl.recs[i].Seq == seq {
 			pl.recs[i].Status = StatusSent
 			return s.saveLogLocked(peer, pl)
 		}
@@ -516,6 +574,9 @@ func (s *Store) Read(peer a2al.Address, after uint64, limit int) (out []Rec, sca
 	return out, uint64(end), end < n
 }
 
+// MaxInSeq is a legacy diagnostic helper returning the largest inbound Seq
+// across all epochs. Do not use it as a sync/pull high-water cursor because
+// Seq is scoped per Epoch.
 func (s *Store) MaxInSeq(peer a2al.Address) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -614,12 +675,26 @@ func (s *Store) loadLogLocked(peer a2al.Address) (*peerLog, error) {
 	if err := cbor.Unmarshal(b, &f); err != nil {
 		return nil, err
 	}
+	pl.epoch = f.Epoch
 	pl.next = f.Next
 	if pl.next == 0 {
 		pl.next = 1
 	}
+	var hasLegacyOut, peerSupportsEpoch bool
 	for _, w := range f.Recs {
-		r := Rec{Seq: w.Seq, Dir: w.Dir, TS: w.TS, Kind: w.Kind, Body: w.Body, Name: w.Name, Size: w.Size, Status: w.Status, Grant: w.Grant}
+		r := Rec{
+			Epoch:          w.Epoch,
+			Seq:            w.Seq,
+			Dir:            w.Dir,
+			TS:             w.TS,
+			Kind:           w.Kind,
+			Body:           w.Body,
+			Name:           w.Name,
+			Size:           w.Size,
+			Status:         w.Status,
+			Grant:          w.Grant,
+			LegacyConflict: w.LegacyConflict,
+		}
 		if len(w.Ref) == 32 {
 			copy(r.Ref[:], w.Ref)
 		}
@@ -627,18 +702,37 @@ func (s *Store) loadLogLocked(peer a2al.Address) (*peerLog, error) {
 			copy(r.Author[:], w.Author)
 		}
 		pl.recs = append(pl.recs, r)
-		if r.Dir == DirOut && r.Seq >= pl.next {
+		if r.Dir == DirOut && r.Epoch == 0 {
+			hasLegacyOut = true
+		}
+		if r.Dir == DirIn && r.Epoch != 0 {
+			peerSupportsEpoch = true
+		}
+		if r.Dir == DirOut && r.Epoch == pl.epoch && r.Seq >= pl.next {
 			pl.next = r.Seq + 1
 		}
 	}
+	pl.legacyEpoch = f.Epoch == 0 && (f.Next > 1 || hasLegacyOut) && !peerSupportsEpoch
 	s.logs[peer] = pl
 	return pl, nil
 }
 
 func (s *Store) saveLogLocked(peer a2al.Address, pl *peerLog) error {
-	f := logFile{Next: pl.next, Recs: make([]recWire, 0, len(pl.recs))}
+	f := logFile{Next: pl.next, Epoch: pl.epoch, Recs: make([]recWire, 0, len(pl.recs))}
 	for _, r := range pl.recs {
-		w := recWire{Seq: r.Seq, Dir: r.Dir, TS: r.TS, Kind: r.Kind, Body: r.Body, Name: r.Name, Size: r.Size, Status: r.Status, Grant: r.Grant}
+		w := recWire{
+			Epoch:          r.Epoch,
+			Seq:            r.Seq,
+			Dir:            r.Dir,
+			TS:             r.TS,
+			Kind:           r.Kind,
+			Body:           r.Body,
+			Name:           r.Name,
+			Size:           r.Size,
+			Status:         r.Status,
+			Grant:          r.Grant,
+			LegacyConflict: r.LegacyConflict,
+		}
 		if r.Ref != ([32]byte{}) {
 			w.Ref = r.Ref[:]
 		}

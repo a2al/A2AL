@@ -349,3 +349,25 @@ export function base64ToUtf8(b64) {
     return '';
   }
 }
+
+export function isAccessDenied(e) {
+  return !!(e && (e.status === 403 || /access denied/i.test(e.message || '')));
+}
+
+export function isNoInbound(e) {
+  return !!(e && e.status === 503 && /^no inbound$/i.test((e.message || '').trim()));
+}
+
+export function isInboundUnreachable(e) {
+  return !!(e && e.status === 502 && /^inbound unreachable$/i.test((e.message || '').trim()));
+}
+
+/**
+ * True when a POST /connect/{aid} error proves the QUIC link succeeded and
+ * only the remote application/service door rejected or failed (ACL, no bound
+ * service_tcp, or local backend dial failure). Never matches 502 "quic connect
+ * failed" or 404 resolve errors.
+ */
+export function isLinkReachableConnectError(e) {
+  return isAccessDenied(e) || isNoInbound(e) || isInboundUnreachable(e);
+}

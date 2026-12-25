@@ -217,11 +217,8 @@ func (d *Daemon) enqueueChatHeal(local, remote a2al.Address) {
 func (d *Daemon) chatWake(ctx context.Context, local, remote a2al.Address, sendPull bool) {
 	d.chatFlush(ctx, local, remote)
 	if sendPull {
-		after := uint64(0)
-		if st, err := d.chatStore(local); err == nil {
-			after = st.MaxInSeq(remote)
-		}
-		body, err := chat.EncodePull(after)
+		// Seq is scoped per-epoch; never emit a cross-epoch MaxInSeq as Pull.After.
+		body, err := chat.EncodePull(0)
 		if err != nil {
 			return
 		}
@@ -277,7 +274,7 @@ func (d *Daemon) flushChatUnsent(ctx context.Context, local, remote a2al.Address
 			res, err = d.chatDeliver(ctx, local, remote, chat.KindMsg, body, false)
 		}
 		if err == nil && res.Code == protocol.EnvelopeOK {
-			_ = st.MarkSent(remote, rec.Seq)
+			_ = st.MarkSent(remote, rec.Epoch, rec.Seq)
 			continue
 		}
 		return

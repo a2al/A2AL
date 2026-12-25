@@ -193,7 +193,11 @@ func chatSend(c *Client, g globalOpts, args []string) {
 		printJSON(true, res)
 		return
 	}
-	fmt.Printf("seq: %v  status: %v\n", res["seq"], res["status"])
+	fmt.Println(formatChatSendSummary(res))
+}
+
+func formatChatSendSummary(res map[string]any) string {
+	return fmt.Sprintf("seq: %d  status: %v", jsonUint(res["seq"]), res["status"])
 }
 
 func chatRead(c *Client, g globalOpts, args []string) {

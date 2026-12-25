@@ -11,6 +11,7 @@ import {
   parseCardData,
   normalizeServiceTCP,
   base64ToUtf8,
+  isLinkReachableConnectError,
 } from '../util.js';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { encode as cborEncode } from 'cborg';
@@ -909,7 +910,7 @@ export async function renderAgents(mount, ctx) {
             el.textContent = t('discover.ping.ok', { ms: Math.round(performance.now() - t0) });
             el.style.color = 'var(--success)';
           } catch (e) {
-            if (e.status === 403 || /access denied/i.test(e.message || '')) {
+            if (isLinkReachableConnectError(e)) {
               el.textContent = t('discover.ping.ok', { ms: Math.round(performance.now() - t0) });
               el.style.color = 'var(--success)';
             } else {

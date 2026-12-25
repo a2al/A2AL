@@ -41,6 +41,7 @@ type Pull struct {
 }
 
 type Msg struct {
+	Epoch  uint64 `json:"epoch,omitempty"`
 	Seq    uint64 `json:"seq"`
 	TS     int64  `json:"ts"`
 	K      string `json:"k"`
@@ -103,7 +104,7 @@ func DecodeMsg(body []byte) (Msg, error) {
 }
 
 func RecFromMsg(m Msg, peer a2al.Address) (Rec, error) {
-	rec := Rec{Seq: m.Seq, TS: m.TS, Body: m.Body, Name: m.Name, Size: m.Size, Grant: strings.TrimSpace(m.Grant)}
+	rec := Rec{Epoch: m.Epoch, Seq: m.Seq, TS: m.TS, Body: m.Body, Name: m.Name, Size: m.Size, Grant: strings.TrimSpace(m.Grant)}
 	switch m.K {
 	case MsgFile:
 		rec.Kind = KindFile
@@ -131,7 +132,7 @@ func RecFromMsg(m Msg, peer a2al.Address) (Rec, error) {
 }
 
 func MsgFromRec(r Rec) Msg {
-	m := Msg{Seq: r.Seq, TS: r.TS, Body: r.Body, Name: r.Name, Size: r.Size, Grant: r.Grant}
+	m := Msg{Epoch: r.Epoch, Seq: r.Seq, TS: r.TS, Body: r.Body, Name: r.Name, Size: r.Size, Grant: r.Grant}
 	if r.Kind == KindFile {
 		m.K = MsgFile
 	} else {

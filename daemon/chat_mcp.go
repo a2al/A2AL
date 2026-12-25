@@ -414,24 +414,23 @@ func (d *Daemon) execChatSend(ctx context.Context, aidStr, peerStr, text, path, 
 		}
 		rec.Grant = grant
 	}
-	seq, err := st.AppendOut(peer, rec)
+	outRec, err := st.AppendOut(peer, rec)
 	if err != nil {
 		return nil, err
 	}
-	if rec.Kind == chat.KindFile {
-		d.noteObjectCabinet(local, rec.Ref, cabinetChat, peer.String())
+	if outRec.Kind == chat.KindFile {
+		d.noteObjectCabinet(local, outRec.Ref, cabinetChat, peer.String())
 	}
 	status := chat.StatusLocal
 	e, _ := st.Get(peer)
 	if e.State == chat.StateMutual {
-		rec.Seq = seq
-		body, err := chat.EncodeMsg(chat.MsgFromRec(rec))
+		body, err := chat.EncodeMsg(chat.MsgFromRec(outRec))
 		if err != nil {
 			return nil, err
 		}
 		res, err := d.chatDeliver(ctx, local, peer, chat.KindMsg, body, false)
 		if err == nil && res.Code == protocol.EnvelopeOK {
-			_ = st.MarkSent(peer, seq)
+			_ = st.MarkSent(peer, outRec.Epoch, outRec.Seq)
 			status = chat.StatusSent
 		} else {
 			d.chatDing(ctx, local, peer)
@@ -439,7 +438,7 @@ func (d *Daemon) execChatSend(ctx context.Context, aidStr, peerStr, text, path, 
 	}
 	// local = queued on this machine (offline path); sent = left. Not a
 	// failure taxonomy and not a receipt — do not add reason fields here.
-	return map[string]any{"seq": seq, "status": status}, nil
+	return map[string]any{"epoch": outRec.Epoch, "seq": outRec.Seq, "status": status}, nil
 }
 
 func (d *Daemon) execChatRead(aidStr, peerStr string, after *uint64, limit int) (map[string]any, error) {
@@ -543,6 +542,7 @@ func (d *Daemon) recToMap(local, peer a2al.Address, r chat.Rec) map[string]any {
 	}
 	m := map[string]any{
 		"idx":    r.Idx,
+		"epoch":  r.Epoch,
 		"seq":    r.Seq,
 		"dir":    r.Dir,
 		"ts":     r.TS,
@@ -550,6 +550,9 @@ func (d *Daemon) recToMap(local, peer a2al.Address, r chat.Rec) map[string]any {
 		"body":   r.Body,
 		"status": r.Status,
 		"author": author.String(),
+	}
+	if r.LegacyConflict {
+		m["legacy_conflict"] = true
 	}
 	if r.Ref != ([32]byte{}) {
 		m["ref"] = hex.EncodeToString(r.Ref[:])

@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -956,5 +957,341 @@ func TestChat_readOmitAfterSeqReturnsNewestPage(t *testing.T) {
 	oldFirst, _ := oldEntries[0].(map[string]any)
 	if oldFirst["body"] != "0" {
 		t.Fatalf("HTTP after_seq=0 first=%v", oldFirst)
+	}
+}
+
+func TestChat_epochResetAndMultiInstanceEndToEnd(t *testing.T) {
+	d := newTestDaemon(t)
+	a := newTestAgent(t, d)
+	b := newTestAgent(t, d)
+	if _, err := d.execChatRequest(context.Background(), a.String(), b.String(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.execChatAccept(context.Background(), b.String(), a.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	evCh, cancel := d.bus.Subscribe(Filter{AID: b, Types: []string{"chat.received"}})
+	defer cancel()
+
+	// 1. First instance sends contiguous seq=1, 2 under epoch1.
+	out1, err := d.execChatSend(context.Background(), a.String(), b.String(), "m1", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, err := d.execChatSend(context.Background(), a.String(), b.String(), "m2", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep1, _ := out1["epoch"].(uint64)
+	if ep1 == 0 || ep1 > (1<<53)-1 || out1["seq"] != uint64(1) {
+		t.Fatalf("out1=%v", out1)
+	}
+	if out2["epoch"] != ep1 || out2["seq"] != uint64(2) {
+		t.Fatalf("out2=%v want epoch=%d seq=2", out2, ep1)
+	}
+	for wantSeq := uint64(1); wantSeq <= 2; wantSeq++ {
+		select {
+		case ev := <-evCh:
+			data, _ := ev.Data.(map[string]any)
+			if data["epoch"] != ep1 || data["seq"] != wantSeq {
+				t.Fatalf("event=%v want epoch=%d seq=%d", data, ep1, wantSeq)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing chat.received seq=%d", wantSeq)
+		}
+	}
+	if _, err := d.execChatMarkRead(b.String(), a.String(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Sender wipes local per-peer log (reinstall / remove+readd) and sends again.
+	//    Must allocate new epoch2 != ep1 and start cleanly at seq=1 without colliding on b.
+	sta, err := d.chatStore(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sta.Delete(b); err != nil {
+		t.Fatal(err)
+	}
+	if err := sta.SetMutual(b); err != nil {
+		t.Fatal(err)
+	}
+	out3, err := d.execChatSend(context.Background(), a.String(), b.String(), "m1", "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep2, _ := out3["epoch"].(uint64)
+	if ep2 == 0 || ep2 == ep1 || out3["seq"] != uint64(1) {
+		t.Fatalf("after reset out3=%v (old ep1=%d)", out3, ep1)
+	}
+	select {
+	case ev := <-evCh:
+		data, _ := ev.Data.(map[string]any)
+		if data["epoch"] != ep2 || data["seq"] != uint64(1) {
+			t.Fatalf("reset event=%v want (%d, 1)", data, ep2)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing chat.received after sender reset")
+	}
+
+	// 3. Exact retransmission of (ep2, 1) must dedup cleanly and emit NO second event.
+	replay, err := chat.EncodeMsg(chat.Msg{Epoch: ep2, Seq: 1, TS: 1_798_070_000_000, K: chat.MsgText, Body: "m1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumed, res := d.consumeEnvelope(b, a, chat.KindMsg, replay)
+	if !consumed || res.Code != protocol.EnvelopeOK {
+		t.Fatalf("replay consumed=%v res=%+v", consumed, res)
+	}
+	select {
+	case ev := <-evCh:
+		t.Fatalf("replay emitted duplicate chat.received: %+v", ev)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	// 4. Concurrent second device / instance ep3 sends seq=1 and seq=3 (gap at 2).
+	const ep3 uint64 = 987654321
+	for _, seq := range []uint64{1, 3} {
+		raw, err := chat.EncodeMsg(chat.Msg{Epoch: ep3, Seq: seq, TS: 1_798_070_001_000 + int64(seq), K: chat.MsgText, Body: "dev2"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumed, res := d.consumeEnvelope(b, a, chat.KindMsg, raw)
+		if !consumed || res.Code != protocol.EnvelopeOK {
+			t.Fatalf("ep3 seq=%d consumed=%v res=%+v", seq, consumed, res)
+		}
+		select {
+		case <-evCh:
+		case <-time.After(time.Second):
+			t.Fatalf("missing chat.received ep3 seq=%d", seq)
+		}
+	}
+
+	got, err := d.execChatRead(b.String(), a.String(), u64ptr(0), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["total"] != 5 || got["unread_count"] != 3 {
+		t.Fatalf("total=%v unread=%v want 5 / 3", got["total"], got["unread_count"])
+	}
+	entries := got["entries"].([]map[string]any)
+	// Verify receiver exposes exact (epoch, seq) so callers can see ep3 jumped 1 -> 3.
+	if entries[3]["epoch"] != ep3 || entries[3]["seq"] != uint64(1) || entries[4]["epoch"] != ep3 || entries[4]["seq"] != uint64(3) {
+		t.Fatalf("unexpected ep3 entries: %+v %+v", entries[3], entries[4])
+	}
+
+	// 5. chatWake(sendPull=true) must always emit Pull.After == 0 (never cross-epoch MaxInSeq).
+	var pullBody []byte
+	d.chatDeliverHook = func(ctx context.Context, local, remote a2al.Address, kind string, body []byte, persist bool) (EnvelopeResult, error) {
+		if kind == chat.KindPull {
+			pullBody = append([]byte(nil), body...)
+		}
+		return EnvelopeResult{Code: protocol.EnvelopeOK}, nil
+	}
+	d.chatWake(context.Background(), b, a, true)
+	p, err := chat.DecodePull(pullBody)
+	if err != nil || p.After != 0 {
+		t.Fatalf("chatWake pull=%+v raw=%q err=%v; want After=0", p, string(pullBody), err)
+	}
+}
+
+func TestChat_legacyConflictAcceptsMarksAndSendsAsyncHint(t *testing.T) {
+	d := newTestDaemon(t)
+	a := newTestAgent(t, d)
+	b := newTestAgent(t, d)
+	if _, err := d.execChatRequest(context.Background(), a.String(), b.String(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.execChatAccept(context.Background(), b.String(), a.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	var nowUnix atomic.Int64
+	nowUnix.Store(1_798_100_000)
+	d.chats.legacyHintMu.Lock()
+	d.chats.legacyHintNow = func() time.Time { return time.Unix(nowUnix.Load(), 0) }
+	d.chats.legacyHintMu.Unlock()
+
+	type hintSend struct {
+		local   a2al.Address
+		remote  a2al.Address
+		kind    string
+		persist bool
+		msg     chat.Msg
+	}
+	hintCh := make(chan hintSend, 8)
+	var failNext atomic.Bool
+	d.chatDeliverHook = func(ctx context.Context, local, remote a2al.Address, kind string, body []byte, persist bool) (EnvelopeResult, error) {
+		if kind == chat.KindMsg {
+			m, err := chat.DecodeMsg(body)
+			if err != nil {
+				t.Errorf("decode hint: %v", err)
+			}
+			hintCh <- hintSend{local: local, remote: remote, kind: kind, persist: persist, msg: m}
+			if failNext.Load() {
+				return EnvelopeResult{Code: protocol.EnvelopeDenied}, nil
+			}
+		}
+		return EnvelopeResult{Code: protocol.EnvelopeOK}, nil
+	}
+
+	sendRaw := func(m chat.Msg) EnvelopeResult {
+		t.Helper()
+		raw, err := chat.EncodeMsg(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		consumed, res := d.consumeEnvelope(b, a, chat.KindMsg, raw)
+		if !consumed {
+			t.Fatalf("not consumed: %+v", res)
+		}
+		return res
+	}
+
+	// 1. Seed legacy seq=1 and seq=2 without conflict -> no hint sent.
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 1, TS: 1000, K: chat.MsgText, Body: "old-1"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("seed 1: %+v", res)
+	}
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 2, TS: 1001, K: chat.MsgText, Body: "old-2"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("seed 2: %+v", res)
+	}
+	select {
+	case h := <-hintCh:
+		t.Fatalf("unexpected hint on clean legacy messages: %+v", h)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// 2. Wiped old peer sends colliding (epoch=0, seq=1) with different body:
+	//    receiver accepts (EnvelopeOK), marks legacy_conflict=true, and async-sends seq=0 hint.
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 1, TS: 2000, K: chat.MsgText, Body: "wiped-1"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("conflict must return EnvelopeOK to avoid old flush HOL block: %+v", res)
+	}
+	select {
+	case h := <-hintCh:
+		if h.local != b || h.remote != a || h.persist {
+			t.Fatalf("unexpected hint meta: %+v", h)
+		}
+		if h.msg.Epoch != 0 || h.msg.Seq != 0 || h.msg.K != chat.MsgText || h.msg.Body != legacyUpgradeHintText {
+			t.Fatalf("unexpected hint payload: %+v", h.msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing async legacy upgrade hint")
+	}
+
+	// Verify b's read log has both old-1 (no legacy_conflict) and wiped-1 (legacy_conflict=true),
+	// and b's outbound DirOut / Unsent was NOT polluted by the out-of-band hint.
+	got, err := d.execChatRead(b.String(), a.String(), u64ptr(0), 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := got["entries"].([]map[string]any)
+	if len(entries) != 3 {
+		t.Fatalf("want 3 entries on b, got %+v", entries)
+	}
+	if _, has := entries[0]["legacy_conflict"]; has {
+		t.Fatalf("clean entry must omit legacy_conflict: %+v", entries[0])
+	}
+	if entries[2]["body"] != "wiped-1" || entries[2]["legacy_conflict"] != true {
+		t.Fatalf("conflict entry mismatch: %+v", entries[2])
+	}
+	stb, err := d.chatStore(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stb.Unsent(a)) != 0 {
+		t.Fatalf("out-of-band hint must not create unsent outbound rec: %+v", stb.Unsent(a))
+	}
+	for _, e := range entries {
+		if e["dir"] == chat.DirOut {
+			t.Fatalf("out-of-band hint must not append DirOut to b log: %+v", e)
+		}
+	}
+
+	// Wait briefly for deferred cooldown write.
+	deadline := time.Now().Add(time.Second)
+	for {
+		d.chats.legacyHintMu.Lock()
+		active := d.chats.legacyHintActive[b.String()+"|"+a.String()]
+		d.chats.legacyHintMu.Unlock()
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("hint goroutine did not finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// 3. Second conflict within 24h cooldown is still accepted + marked, but sends NO second hint.
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 2, TS: 2001, K: chat.MsgText, Body: "wiped-2"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("second conflict: %+v", res)
+	}
+	select {
+	case h := <-hintCh:
+		t.Fatalf("cooldown violated, got extra hint: %+v", h)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// 4. Advance clock past 24h cooldown; simulate failed delivery -> enters 1m backoff, not 24h.
+	nowUnix.Add(int64((25 * time.Hour).Seconds()))
+	failNext.Store(true)
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 1, TS: 3000, K: chat.MsgText, Body: "wiped-3"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("third conflict: %+v", res)
+	}
+	select {
+	case <-hintCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing post-cooldown hint attempt")
+	}
+	deadline = time.Now().Add(time.Second)
+	for {
+		d.chats.legacyHintMu.Lock()
+		active := d.chats.legacyHintActive[b.String()+"|"+a.String()]
+		d.chats.legacyHintMu.Unlock()
+		if !active {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed hint goroutine did not finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	failNext.Store(false)
+	// Within 1m failure backoff -> suppressed.
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 1, TS: 3001, K: chat.MsgText, Body: "wiped-4"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("fourth conflict: %+v", res)
+	}
+	select {
+	case h := <-hintCh:
+		t.Fatalf("backoff violated: %+v", h)
+	case <-time.After(60 * time.Millisecond):
+	}
+	// Past 1m failure backoff -> retries and succeeds.
+	nowUnix.Add(int64((2 * time.Minute).Seconds()))
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 1, TS: 3002, K: chat.MsgText, Body: "wiped-5"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("fifth conflict: %+v", res)
+	}
+	select {
+	case h := <-hintCh:
+		if h.msg.Seq != 0 || h.msg.Body != legacyUpgradeHintText {
+			t.Fatalf("unexpected retry hint: %+v", h.msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing retry hint after backoff")
+	}
+
+	// 5. Delivering seq=0 twice with different bodies to a new receiver must NEVER trigger a hint back.
+	nowUnix.Add(int64((48 * time.Hour).Seconds()))
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 0, TS: 4000, K: chat.MsgText, Body: "hint-a"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("seq=0 a: %+v", res)
+	}
+	if res := sendRaw(chat.Msg{Epoch: 0, Seq: 0, TS: 4001, K: chat.MsgText, Body: "hint-b"}); res.Code != protocol.EnvelopeOK {
+		t.Fatalf("seq=0 b: %+v", res)
+	}
+	select {
+	case h := <-hintCh:
+		t.Fatalf("seq=0 must never trigger conflict hint back: %+v", h)
+	case <-time.After(60 * time.Millisecond):
 	}
 }

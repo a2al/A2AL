@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/hex"
 	"log/slog"
 	"os"
@@ -18,6 +19,13 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+const (
+	legacyUpgradeHintText    = "[系统提示] 你的 a2al 版本过低，与对方消息序列发生冲突，消息无法保证完整送达，请尽快升级。"
+	legacyHintCooldown       = 24 * time.Hour
+	legacyHintRetryBackoff   = time.Minute
+	legacyHintDeliverTimeout = 15 * time.Second
+)
+
 type chatManager struct {
 	baseDir string
 	log     *slog.Logger
@@ -28,15 +36,27 @@ type chatManager struct {
 	inviteMu    sync.Mutex
 	inviteStep  map[a2al.Address]int
 	inviteTimer map[a2al.Address]*time.Timer
+
+	legacyHintMu       sync.Mutex
+	legacyHintNext     map[string]time.Time
+	legacyHintActive   map[string]bool
+	legacyHintNow      func() time.Time
+	legacyHintCooldown time.Duration
+	legacyHintBackoff  time.Duration
 }
 
 func newChatManager(dataDir string, log *slog.Logger) *chatManager {
 	return &chatManager{
-		baseDir:     filepath.Join(dataDir, "agents"),
-		log:         log,
-		open:        make(map[a2al.Address]*chat.Store),
-		inviteStep:  make(map[a2al.Address]int),
-		inviteTimer: make(map[a2al.Address]*time.Timer),
+		baseDir:            filepath.Join(dataDir, "agents"),
+		log:                log,
+		open:               make(map[a2al.Address]*chat.Store),
+		inviteStep:         make(map[a2al.Address]int),
+		inviteTimer:        make(map[a2al.Address]*time.Timer),
+		legacyHintNext:     make(map[string]time.Time),
+		legacyHintActive:   make(map[string]bool),
+		legacyHintNow:      time.Now,
+		legacyHintCooldown: legacyHintCooldown,
+		legacyHintBackoff:  legacyHintRetryBackoff,
 	}
 }
 
@@ -231,12 +251,12 @@ func (d *Daemon) onChatMsg(local, remote a2al.Address, _ string, body []byte) (b
 	if err != nil {
 		return true, EnvelopeResult{Code: protocol.EnvelopeDenied}
 	}
-	dup, unreadEdge, err := st.AppendIn(remote, rec)
+	dup, unreadEdge, conflict, err := st.AppendIn(remote, rec)
 	if err != nil {
 		return true, EnvelopeResult{Code: protocol.EnvelopeDenied}
 	}
 	if !dup {
-		d.publishChat(local, "chat.received", map[string]any{"peer": remote.String(), "seq": rec.Seq})
+		d.publishChat(local, "chat.received", map[string]any{"peer": remote.String(), "epoch": rec.Epoch, "seq": rec.Seq})
 		if unreadEdge {
 			d.publishChat(local, "chat.unread", map[string]any{"peer": remote.String(), "unread_count": st.UnreadCount(remote)})
 		}
@@ -245,8 +265,76 @@ func (d *Daemon) onChatMsg(local, remote a2al.Address, _ string, body []byte) (b
 			d.noteObjectCabinet(local, rec.Ref, cabinetChat, remote.String())
 			go d.prefetchObject(local, rec.Ref, remote)
 		}
+		if conflict {
+			d.enqueueLegacyUpgradeHint(local, remote)
+		}
 	}
 	return true, EnvelopeResult{Code: protocol.EnvelopeOK}
+}
+
+// enqueueLegacyUpgradeHint sends a single out-of-band seq=0 upgrade reminder to
+// a pre-epoch peer that triggered an epoch=0 payload-conflict. Runs async so
+// EnvelopeConsumer never dials or blocks; never touches local DirOut or pl.next.
+func (d *Daemon) enqueueLegacyUpgradeHint(local, remote a2al.Address) {
+	if d.chats == nil || local == remote {
+		return
+	}
+	key := local.String() + "|" + remote.String()
+	d.chats.legacyHintMu.Lock()
+	nowFn := d.chats.legacyHintNow
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	cooldown := d.chats.legacyHintCooldown
+	if cooldown <= 0 {
+		cooldown = legacyHintCooldown
+	}
+	backoff := d.chats.legacyHintBackoff
+	if backoff <= 0 {
+		backoff = legacyHintRetryBackoff
+	}
+	now := nowFn()
+	if d.chats.legacyHintActive[key] {
+		d.chats.legacyHintMu.Unlock()
+		return
+	}
+	if next, ok := d.chats.legacyHintNext[key]; ok && now.Before(next) {
+		d.chats.legacyHintMu.Unlock()
+		return
+	}
+	d.chats.legacyHintActive[key] = true
+	d.chats.legacyHintMu.Unlock()
+
+	go func() {
+		delivered := false
+		defer func() {
+			delay := backoff
+			if delivered {
+				delay = cooldown
+			}
+			d.chats.legacyHintMu.Lock()
+			delete(d.chats.legacyHintActive, key)
+			d.chats.legacyHintNext[key] = nowFn().Add(delay)
+			d.chats.legacyHintMu.Unlock()
+		}()
+		if !d.chatMutual(local, remote) {
+			return
+		}
+		body, err := chat.EncodeMsg(chat.Msg{
+			Epoch: 0,
+			Seq:   0,
+			TS:    nowFn().UnixMilli(),
+			K:     chat.MsgText,
+			Body:  legacyUpgradeHintText,
+		})
+		if err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), legacyHintDeliverTimeout)
+		defer cancel()
+		res, err := d.chatDeliver(ctx, local, remote, chat.KindMsg, body, false)
+		delivered = err == nil && res.Code == protocol.EnvelopeOK
+	}()
 }
 
 func (d *Daemon) chatMutual(local, remote a2al.Address) bool {
