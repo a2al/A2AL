@@ -16,7 +16,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/chat"
@@ -24,8 +26,9 @@ import (
 )
 
 const (
-	cabinetChat  = "chat"
-	cabinetGroup = "group"
+	cabinetChat      = "chat"
+	cabinetGroup     = "group"
+	casOrphanPartTTL = 48 * time.Hour
 )
 
 const casGrantBytes = 32
@@ -501,7 +504,120 @@ func (d *Daemon) locateObject(localAID a2al.Address, id [32]byte, hint a2al.Addr
 	}
 }
 
-func (d *Daemon) serveCASFile(w http.ResponseWriter, aid a2al.Address, id [32]byte, method string) bool {
+// parseSingleByteRange parses a single RFC 9110 byte range header
+// ("bytes=start-end", "bytes=start-", or "bytes=-suffix"). Multipart ranges or
+// unsupported units return hasRange=false so the server falls back to 200 OK.
+func parseSingleByteRange(raw string, total int64) (start, end int64, hasRange, satisfiable bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, 0, false, true
+	}
+	if len(raw) < 6 || !strings.EqualFold(raw[:6], "bytes=") {
+		return 0, 0, false, true
+	}
+	spec := strings.TrimSpace(raw[6:])
+	if spec == "" || strings.Contains(spec, ",") {
+		return 0, 0, false, true
+	}
+	dash := strings.IndexByte(spec, '-')
+	if dash < 0 || strings.IndexByte(spec[dash+1:], '-') >= 0 {
+		return 0, 0, false, true
+	}
+	sStr := strings.TrimSpace(spec[:dash])
+	eStr := strings.TrimSpace(spec[dash+1:])
+	if sStr == "" && eStr == "" {
+		return 0, 0, false, true
+	}
+	if sStr == "" {
+		suffix, err := strconv.ParseInt(eStr, 10, 64)
+		if err != nil || suffix < 0 {
+			return 0, 0, false, true
+		}
+		if total <= 0 || suffix == 0 {
+			return 0, 0, true, false
+		}
+		if suffix >= total {
+			return 0, total - 1, true, true
+		}
+		return total - suffix, total - 1, true, true
+	}
+	s, err := strconv.ParseInt(sStr, 10, 64)
+	if err != nil || s < 0 {
+		return 0, 0, false, true
+	}
+	if eStr == "" {
+		if total <= 0 || s >= total {
+			return 0, 0, true, false
+		}
+		return s, total - 1, true, true
+	}
+	e, err := strconv.ParseInt(eStr, 10, 64)
+	if err != nil || e < 0 || s > e {
+		return 0, 0, false, true
+	}
+	if total <= 0 || s >= total {
+		return 0, 0, true, false
+	}
+	if e >= total {
+		e = total - 1
+	}
+	return s, e, true, true
+}
+
+// parseContentRange parses "bytes <start>-<end>/<total>" with a known total > 0.
+func parseContentRange(raw string) (start, end, total int64, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 6 || !strings.EqualFold(raw[:6], "bytes ") {
+		return 0, 0, 0, false
+	}
+	rest := strings.TrimSpace(raw[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
+		return 0, 0, 0, false
+	}
+	span, totalStr := strings.TrimSpace(rest[:slash]), strings.TrimSpace(rest[slash+1:])
+	if totalStr == "*" || totalStr == "" {
+		return 0, 0, 0, false
+	}
+	total, err := strconv.ParseInt(totalStr, 10, 64)
+	if err != nil || total <= 0 {
+		return 0, 0, 0, false
+	}
+	dash := strings.IndexByte(span, '-')
+	if dash <= 0 || dash == len(span)-1 {
+		return 0, 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(span[:dash], 10, 64)
+	end, err2 := strconv.ParseInt(span[dash+1:], 10, 64)
+	if err1 != nil || err2 != nil || start < 0 || end < start || end >= total {
+		return 0, 0, 0, false
+	}
+	return start, end, total, true
+}
+
+// parseUnsatisfiedContentRange parses "bytes */<total>" from a 416 response.
+func parseUnsatisfiedContentRange(raw string) (total int64, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 6 || !strings.EqualFold(raw[:6], "bytes ") {
+		return 0, false
+	}
+	rest := strings.TrimSpace(raw[6:])
+	if !strings.HasPrefix(rest, "*/") {
+		return 0, false
+	}
+	total, err := strconv.ParseInt(strings.TrimSpace(rest[2:]), 10, 64)
+	if err != nil || total < 0 {
+		return 0, false
+	}
+	return total, true
+}
+
+// serveCASFile writes a local CAS object as HTTP/1.1, supporting single byte
+// Range requests (206 / 416). It returns true only when a complete object
+// transfer reached the final byte without write error (full 200 GET, or 206
+// GET covering end == total-1; HEAD returns true on 200 so callers still gate
+// noteCASServed on method == GET).
+func (d *Daemon) serveCASFile(w http.ResponseWriter, r *http.Request, aid a2al.Address, id [32]byte) bool {
 	idx, err := d.loadCasIndex(aid)
 	if err != nil {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -523,19 +639,55 @@ func (d *Daemon) serveCASFile(w http.ResponseWriter, aid a2al.Address, id [32]by
 		http.Error(w, "not found", http.StatusNotFound)
 		return false
 	}
-	if st.Size() != rec.Size {
+	total := st.Size()
+	if total != rec.Size {
 		http.Error(w, "gone", http.StatusGone)
 		return false
 	}
+	method := http.MethodGet
+	rangeHdr := ""
+	if r != nil {
+		if r.Method != "" {
+			method = r.Method
+		}
+		rangeHdr = r.Header.Get("Range")
+	}
+
+	start, end, hasRange, satisfiable := parseSingleByteRange(rangeHdr, total)
+	if hasRange && !satisfiable {
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", total))
+		http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+		return false
+	}
+
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("ETag", `"`+hex.EncodeToString(id[:])+`"`)
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", st.Size()))
+	w.Header().Set("Accept-Ranges", "bytes")
+
+	if hasRange {
+		span := end - start + 1
+		if _, err := f.Seek(start, io.SeekStart); err != nil {
+			http.Error(w, "seek failed", http.StatusInternalServerError)
+			return false
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", span))
+		w.WriteHeader(http.StatusPartialContent)
+		if method == http.MethodHead {
+			return false
+		}
+		n, err := io.CopyN(w, f, span)
+		return err == nil && n == span && end == total-1
+	}
+
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", total))
 	w.WriteHeader(http.StatusOK)
 	if method == http.MethodHead {
 		return true
 	}
-	_, _ = io.Copy(w, f)
-	return true
+	n, err := io.Copy(w, f)
+	return err == nil && n == total
 }
 
 func copyFile(src, dest string) error {
@@ -567,37 +719,108 @@ func (d *Daemon) writeBodyToFilesRoot(aid a2al.Address, data []byte, name string
 	return d.ingestCASObject(aid, bytes.NewReader(data), name)
 }
 
+// verifyCASFile hashes path and verifies its SHA-256 equals id.
+func verifyCASFile(path string, id [32]byte) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return 0, err
+	}
+	var got [32]byte
+	copy(got[:], h.Sum(nil))
+	if got != id {
+		return n, fmt.Errorf("cas: hash mismatch")
+	}
+	return n, nil
+}
+
+// cleanOrphanCASPart lazily removes an abandoned .part older than maxAge.
+func cleanOrphanCASPart(part string, maxAge time.Duration) {
+	if maxAge <= 0 {
+		return
+	}
+	st, err := os.Stat(part)
+	if err != nil || st.IsDir() {
+		return
+	}
+	if time.Since(st.ModTime()) > maxAge {
+		_ = os.Remove(part)
+	}
+}
+
 // writeCASFile streams r into dest after hashing. Existing dest is left
-// untouched until the digest matches id (writes dest+".part" then renames).
+// untouched until the digest matches id (writes dest+".part" then places via
+// placeCASTemp without removing an existing dest). On read/network error,
+// .part is preserved on disk; only a verified hash mismatch removes .part.
 func writeCASFile(r io.Reader, dest string, id [32]byte) error {
+	return writeCASFull(r, -1, dest, id)
+}
+
+// writeCASFull writes a full 200 OK body from offset 0 into dest+".part".
+// If expectedLen >= 0 and fewer bytes arrive (short read / interrupted stream),
+// .part is kept for resume instead of being misclassified as a hash mismatch.
+func writeCASFull(r io.Reader, expectedLen int64, dest string, id [32]byte) error {
 	tmp := dest + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(f, h), r)
+	n, err := io.Copy(io.MultiWriter(f, h), r)
 	cerr := f.Close()
 	if err != nil {
-		os.Remove(tmp)
 		return err
 	}
 	if cerr != nil {
-		os.Remove(tmp)
 		return cerr
+	}
+	if expectedLen >= 0 && n < expectedLen {
+		return fmt.Errorf("cas: interrupted transfer %d/%d: %w", n, expectedLen, io.ErrUnexpectedEOF)
 	}
 	var got [32]byte
 	copy(got[:], h.Sum(nil))
 	if got != id {
-		os.Remove(tmp)
+		_ = os.Remove(tmp)
 		return fmt.Errorf("cas: hash mismatch")
 	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(dest)
-		if err2 := os.Rename(tmp, dest); err2 != nil {
-			os.Remove(tmp)
-			return err2
-		}
+	return placeCASTemp(tmp, dest, n)
+}
+
+// appendCASPart seeks part to offset and appends up to wantSpan bytes from r.
+// Short reads or stream errors leave the written prefix intact on disk.
+func appendCASPart(r io.Reader, part string, offset, wantSpan int64) (int64, error) {
+	f, err := os.OpenFile(part, os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
 	}
-	return nil
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		_ = f.Close()
+		return 0, err
+	}
+	n, err := io.CopyN(f, r, wantSpan)
+	cerr := f.Close()
+	if err != nil {
+		return n, err
+	}
+	if cerr != nil {
+		return n, cerr
+	}
+	return n, nil
+}
+
+// finalizeCASPart verifies the full SHA-256 of part against id, then places it
+// atomically at dest. A verified hash mismatch removes part so corrupted bytes
+// cannot poison subsequent retries.
+func finalizeCASPart(part, dest string, id [32]byte) error {
+	n, err := verifyCASFile(part, id)
+	if err != nil {
+		_ = os.Remove(part)
+		return err
+	}
+	return placeCASTemp(part, dest, n)
 }

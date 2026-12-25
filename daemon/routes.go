@@ -113,10 +113,11 @@ func (d *Daemon) routes() http.Handler {
 
 	// Mount Web UI assets and the AID proxy outside withMiddleware:
 	// - Web UI HTML/JS/CSS contain no sensitive data; auth happens at the API call level.
-	// - AID proxy must accept arbitrary Content-Types and requests without an API token.
+	// - AID proxy must accept arbitrary Content-Types and streaming request bodies without
+	//   the 1 MiB control-plane cap, while still enforcing the same Host/token auth gate.
 	outer := http.NewServeMux()
 	registerWebUIRoutes(outer)
-	outer.Handle("/aid/", d.newAIDProxy())
+	outer.Handle("/aid/", d.withAuthOnly(d.newAIDProxy()))
 	outer.Handle("/", d.withMiddleware(mux))
 	return outer
 }
@@ -179,6 +180,55 @@ func (d *Daemon) withAgentMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// authenticateRequest enforces the daemon's HTTP access policy:
+//   - No api_token configured  → open on loopback and remote.
+//   - api_token configured     → loopback callers bypass by default;
+//                                remote callers must present Bearer token.
+//   - require_local_token=true → loopback callers must also present token.
+//
+// Loopback access additionally enforces a Host-header check (400) to defeat
+// DNS rebinding from browsers. An absent Host header (HTTP/1.0, raw TCP tools)
+// is allowed because non-browser callers never send a spoofed Host.
+//
+// Returns usedToken=true when the daemon's APIToken was required and verified.
+func (d *Daemon) authenticateRequest(w http.ResponseWriter, r *http.Request) (usedToken bool, ok bool) {
+	if isLoopback(r) && r.Host != "" && !hostHeaderIsLoopback(r.Host) {
+		http.Error(w, `{"error":"host header not allowed"}`, http.StatusBadRequest)
+		return false, false
+	}
+	isLocal := isLoopback(r) && (r.Host == "" || hostHeaderIsLoopback(r.Host))
+	needToken := d.cfg.APIToken != "" && (!isLocal || d.cfg.RequireLocalToken)
+	if needToken {
+		got := r.Header.Get("Authorization")
+		want := "Bearer " + d.cfg.APIToken
+		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return false, false
+		}
+		return true, true
+	}
+	return false, true
+}
+
+// withAuthOnly enforces Host-header and APIToken checks without applying the
+// control-plane body cap or JSON Content-Type rule (used for /aid/).
+// When the daemon's own APIToken was consumed, the Authorization header is
+// stripped on a shallow clone so the local token is never forwarded to remote
+// AIDs. When no local token was required, the request passes through untouched.
+func (d *Daemon) withAuthOnly(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		usedToken, ok := d.authenticateRequest(w, r)
+		if !ok {
+			return
+		}
+		if usedToken {
+			r = r.Clone(r.Context())
+			r.Header.Del("Authorization")
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (d *Daemon) withMiddleware(next http.Handler) http.Handler {
 	const maxRequestBody = 1 << 20 // 1 MiB
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -194,29 +244,8 @@ func (d *Daemon) withMiddleware(next http.Handler) http.Handler {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
 		}
 
-		// Auth model:
-		//   - No api_token configured  → fully open (local + remote).
-		//   - api_token configured     → loopback callers bypass by default;
-		//                                 remote callers must present Bearer token.
-		//   - require_local_token=true → loopback callers must also present token.
-		// Loopback access additionally enforces Host-header check to defeat DNS rebinding.
-		// Reject requests that arrive on loopback but carry a non-loopback Host
-		// header — this is the fingerprint of a DNS-rebinding attack from a browser.
-		// An absent Host header (HTTP/1.0 clients, raw TCP tools) is allowed because
-		// non-browser callers never send a spoofed Host.
-		if isLoopback(r) && r.Host != "" && !hostHeaderIsLoopback(r.Host) {
-			http.Error(w, `{"error":"host header not allowed"}`, http.StatusBadRequest)
+		if _, ok := d.authenticateRequest(w, r); !ok {
 			return
-		}
-		isLocal := isLoopback(r) && (r.Host == "" || hostHeaderIsLoopback(r.Host))
-		needToken := d.cfg.APIToken != "" && (!isLocal || d.cfg.RequireLocalToken)
-		if needToken {
-			got := r.Header.Get("Authorization")
-			want := "Bearer " + d.cfg.APIToken
-			if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
-				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
-				return
-			}
 		}
 		switch {
 		case streaming:

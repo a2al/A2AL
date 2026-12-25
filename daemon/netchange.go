@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/a2al/a2al/internal/netif"
 )
 
 const (
@@ -57,18 +59,11 @@ const (
 // inside handleNetworkChangeCascade would immediately fire recoveryNotify and
 // race forcePublishNodeOnce with an incomplete NATUnknown record. Mirroring
 // pollNetworkFingerprint, OfflineSuspect is only set when no outbound IP route
-// currently exists (true local outage).
+// exists — and ONLY after netExternalCoalesce expires in runNetworkMonitor so
+// transient sub-second interface handovers (e.g. 62ms wlan0 -> || -> ccmni0)
+// are absorbed by the trailing-edge debounce window.
 func (d *Daemon) TriggerNetworkChange() {
-	if d == nil {
-		return
-	}
-	if d.h != nil && d.h.Node() != nil {
-		v4, v6 := daemonOutboundIP()
-		if v4 == nil && v6 == nil {
-			d.h.Node().SetOfflineSuspect(true)
-		}
-	}
-	if d.netExternalTrigger == nil {
+	if d == nil || d.netExternalTrigger == nil {
 		return
 	}
 	select {
@@ -125,6 +120,10 @@ func (d *Daemon) runNetworkMonitor(ctx context.Context) {
 			extC = extTimer.C
 		case <-extC:
 			extC = nil
+			v4, v6 := d.outboundIP()
+			if v4 == nil && v6 == nil {
+				d.markOfflineSuspect()
+			}
 			if d.log != nil {
 				d.log.Info("external network change detected, triggering cascade")
 			}
@@ -267,42 +266,55 @@ func (d *Daemon) pruneFlapTimesLocked(now time.Time) {
 }
 
 func (d *Daemon) currentNetworkFingerprint() string {
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return ""
-	}
-	sort.Slice(ifaces, func(i, j int) bool { return ifaces[i].Name < ifaces[j].Name })
+	return computeNetworkFingerprint(netif.Interfaces, netif.InterfaceAddrs, daemonOutboundIP)
+}
+
+func computeNetworkFingerprint(
+	listIfaces func() ([]net.Interface, error),
+	listAddrs func(*net.Interface) ([]net.Addr, error),
+	outboundFn func() (net.IP, net.IP),
+) string {
+	ifaces, ifaceErr := listIfaces()
 
 	var b strings.Builder
-	for _, itf := range ifaces {
-		// Track active non-loopback interfaces only.
-		if itf.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		if itf.Flags&net.FlagUp == 0 {
-			continue
-		}
-		b.WriteString(itf.Name)
-		b.WriteByte('|')
-		b.WriteString(itf.HardwareAddr.String())
-		b.WriteByte('|')
-		addrs, err := itf.Addrs()
-		if err == nil {
-			ss := make([]string, 0, len(addrs))
-			for _, a := range addrs {
-				ss = append(ss, a.String())
+	if ifaceErr == nil {
+		sort.Slice(ifaces, func(i, j int) bool { return ifaces[i].Name < ifaces[j].Name })
+		for _, itf := range ifaces {
+			// Track active non-loopback interfaces only.
+			if itf.Flags&net.FlagLoopback != 0 {
+				continue
 			}
-			sort.Strings(ss)
-			for _, s := range ss {
-				b.WriteString(s)
-				b.WriteByte(',')
+			if itf.Flags&net.FlagUp == 0 {
+				continue
 			}
+			b.WriteString(itf.Name)
+			b.WriteByte('|')
+			b.WriteString(itf.HardwareAddr.String())
+			b.WriteByte('|')
+			addrs, err := listAddrs(&itf)
+			if err == nil {
+				ss := make([]string, 0, len(addrs))
+				for _, a := range addrs {
+					ss = append(ss, a.String())
+				}
+				sort.Strings(ss)
+				for _, s := range ss {
+					b.WriteString(s)
+					b.WriteByte(',')
+				}
+			}
+			b.WriteByte(';')
 		}
-		b.WriteByte(';')
 	}
 	// Include both outbound IPs in fingerprint so v6 topology changes are detected.
 	// v4 key kept as "out=" for backward compatibility; v6 appended as "out6=".
-	v4out, v6out := daemonOutboundIP()
+	// Even when interface enumeration fails (e.g. restricted sandbox), continue
+	// hashing outbound IPs instead of returning "" so passive change detection
+	// still functions; only return "" when neither source produced anything.
+	v4out, v6out := outboundFn()
+	if ifaceErr != nil && v4out == nil && v6out == nil {
+		return ""
+	}
 	if v4out != nil {
 		b.WriteString("out=")
 		b.WriteString(v4out.String())
@@ -372,6 +384,23 @@ func (d *Daemon) fingerprint() string {
 		return d.netFingerprintFn()
 	}
 	return d.currentNetworkFingerprint()
+}
+
+func (d *Daemon) outboundIP() (net.IP, net.IP) {
+	if d.netOutboundIPFn != nil {
+		return d.netOutboundIPFn()
+	}
+	return daemonOutboundIP()
+}
+
+func (d *Daemon) markOfflineSuspect() {
+	if d.testSetOfflineSuspectFn != nil {
+		d.testSetOfflineSuspectFn(true)
+		return
+	}
+	if d.h != nil && d.h.Node() != nil {
+		d.h.Node().SetOfflineSuspect(true)
+	}
 }
 
 func (d *Daemon) tryConsumeNetChangeEvent() bool {
@@ -462,7 +491,8 @@ func (d *Daemon) handleGuardTick(ctx context.Context) {
 	needEval := d.deferredEndpointEval &&
 		!d.inFlapModeLocked(now) &&
 		now.After(d.nodePublishQuietTill) &&
-		!hasEvent
+		!hasEvent &&
+		!d.netCascadeRunning
 	d.netMu.Unlock()
 	if needEval {
 		if d.testGuardRepublishFn != nil {

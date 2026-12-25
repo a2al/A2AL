@@ -647,20 +647,48 @@ func (d *Daemon) execAgentPublish(ctx context.Context, aidStr string) (uint64, e
 	// Allow the node AID itself to be passed to force an immediate node endpoint
 	// republish without adding a separate API route.
 	if aid == d.nodeAddr {
-		if err := d.publishNodeOnce(ctx); err != nil {
+		seq, err := d.publishNodeOnceWithFloor(ctx, 0, false)
+		if err != nil {
 			return 0, errPublish
 		}
-		d.nodePublishMu.Lock()
-		seq := d.nodePublishSeq
-		d.nodePublishMu.Unlock()
 		return seq, nil
 	}
+	d.regMu.RLock()
+	exists := d.reg.Get(aid) != nil
+	d.regMu.RUnlock()
+	if !exists {
+		return 0, errNotFound
+	}
+
+	// Serialize per-AID endpoint publishing with tryRepublishAgent so manual
+	// POST /publish and background auto-republish never mint the same e.Seq+1
+	// (which would trigger ErrStaleRecord and falsely trip the migration sentinel).
+	// Lock order: agentPubLocks → regMu (never inverted; GET/PATCH/DELETE do not
+	// touch agentPubLocks).
+	mu := d.agentPubLock(aid)
+	mu.Lock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			mu.Unlock()
+		}
+	}
+	defer unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, errPublish
+	}
+
+	// Re-read after acquiring mu to pick up any seq written by a preceding publish.
 	d.regMu.RLock()
 	e := d.reg.Get(aid)
 	d.regMu.RUnlock()
 	if e == nil {
 		return 0, errNotFound
 	}
+	// Record heartbeat AFTER acquiring mu so any background tryRepublishAgent
+	// spawned by touchHeartbeat sees mu held and skips cleanly instead of racing.
 	d.touchHeartbeat(aid)
 	// Warn when service_tcp is set but unreachable; still allow publish for agents with their own public URL.
 	if e.ServiceTCP != "" && !probeTCP(e.ServiceTCP, 2*time.Second) {
@@ -699,13 +727,14 @@ func (d *Daemon) execAgentPublish(ctx context.Context, aidStr string) (uint64, e
 	}
 persist:
 	d.regMu.Lock()
-	defer d.regMu.Unlock()
 	e = d.reg.Get(aid)
 	if e == nil {
+		d.regMu.Unlock()
 		return 0, errNotFound
 	}
 	e.Seq = nextSeq
 	if err := d.reg.Put(e); err != nil {
+		d.regMu.Unlock()
 		return 0, errPersist
 	}
 	d.recordAgentPublishTime(aid)
@@ -713,6 +742,8 @@ persist:
 	// the user explicitly triggers POST /publish. This ensures a manual refresh
 	// is a full cycle (endpoint + services + profile), matching tryRepublishAgent.
 	snap := *e
+	d.regMu.Unlock()
+	unlock()
 	go func() {
 		svcCtx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()

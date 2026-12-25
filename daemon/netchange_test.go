@@ -5,6 +5,8 @@ package daemon
 
 import (
 	"context"
+	"errors"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -374,6 +376,23 @@ func TestHandleGuardTick_NoDualRepublishWhenCascadePending(t *testing.T) {
 	close(cascadeRelease)
 }
 
+func TestHandleGuardTick_SkipsDirectRepublishWhileCascadeRunning(t *testing.T) {
+	now := time.Now()
+	var republishCalls int32
+	d := &Daemon{
+		netChangeNotify:      make(chan struct{}, 1),
+		deferredEndpointEval: true,
+		nodePublishQuietTill: now.Add(-time.Second),
+		netCascadeRunning:    true,
+		testNowFn:            func() time.Time { return now },
+		testGuardRepublishFn: func(context.Context) { atomic.AddInt32(&republishCalls, 1) },
+	}
+	d.handleGuardTick(context.Background())
+	if got := atomic.LoadInt32(&republishCalls); got != 0 {
+		t.Fatalf("republish should not fire while cascade is running: got %d calls", got)
+	}
+}
+
 func TestHandleGuardTick_FlapModeSuppressesDirectRepublish(t *testing.T) {
 	now := time.Now()
 	var republishCalls int32
@@ -410,5 +429,57 @@ func TestMaybeRepublishNodeOnEndpointChange_AutoPublishOffClearsDeferredFlag(t *
 	defer d.netMu.Unlock()
 	if d.deferredEndpointEval {
 		t.Fatal("deferred flag should be cleared when auto_publish is disabled")
+	}
+}
+
+func TestComputeNetworkFingerprint_FallbackOnInterfacesError(t *testing.T) {
+	errDenied := errors.New("route ip+net: netlinkrib: permission denied")
+	failIfaces := func() ([]net.Interface, error) { return nil, errDenied }
+	noAddrs := func(*net.Interface) ([]net.Addr, error) { return nil, errDenied }
+
+	// When interface enumeration fails but outbound IP is available, fallback
+	// must still produce a valid, topology-sensitive fingerprint.
+	fp1 := computeNetworkFingerprint(failIfaces, noAddrs, func() (net.IP, net.IP) {
+		return net.ParseIP("192.168.1.10"), nil
+	})
+	fp2 := computeNetworkFingerprint(failIfaces, noAddrs, func() (net.IP, net.IP) {
+		return net.ParseIP("10.88.214.165"), net.ParseIP("2408:8409::1")
+	})
+	if fp1 == "" || fp2 == "" {
+		t.Fatalf("expected non-empty fallback fingerprints, got fp1=%q fp2=%q", fp1, fp2)
+	}
+	if fp1 == fp2 {
+		t.Fatalf("expected different fallback fingerprints when outbound IPs differ: %q", fp1)
+	}
+
+	// Only return empty when both interface enumeration fails and neither outbound IP exists.
+	fpEmpty := computeNetworkFingerprint(failIfaces, noAddrs, func() (net.IP, net.IP) {
+		return nil, nil
+	})
+	if fpEmpty != "" {
+		t.Fatalf("expected empty fingerprint when interfaces fail and no outbound IP, got %q", fpEmpty)
+	}
+
+	// Normal path uses listAddrs callback on active non-loopback interfaces.
+	var addrsCalled int32
+	fpNormal := computeNetworkFingerprint(
+		func() ([]net.Interface, error) {
+			return []net.Interface{
+				{Index: 1, Name: "lo", Flags: net.FlagUp | net.FlagLoopback},
+				{Index: 2, Name: "wlan0", Flags: net.FlagUp},
+				{Index: 3, Name: "eth0", Flags: 0}, // down
+			}, nil
+		},
+		func(ifi *net.Interface) ([]net.Addr, error) {
+			atomic.AddInt32(&addrsCalled, 1)
+			return []net.Addr{&net.IPNet{IP: net.ParseIP("192.168.1.10"), Mask: net.CIDRMask(24, 32)}}, nil
+		},
+		func() (net.IP, net.IP) { return net.ParseIP("192.168.1.10"), nil },
+	)
+	if fpNormal == "" {
+		t.Fatal("expected non-empty normal fingerprint")
+	}
+	if got := atomic.LoadInt32(&addrsCalled); got != 1 {
+		t.Fatalf("listAddrs calls: got %d, want 1 (active non-loopback only)", got)
 	}
 }

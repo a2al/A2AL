@@ -100,7 +100,7 @@ func (d *Daemon) serveAIDProxyCAS(w http.ResponseWriter, r *http.Request, aid a2
 		return false
 	}
 	if d.casLocalHolder(aid) {
-		d.serveCASFile(w, aid, id, r.Method)
+		d.serveCASFile(w, r, aid, id)
 		return true
 	}
 	d.proxyRemoteCAS(w, r, aid, id)
@@ -123,6 +123,9 @@ func (d *Daemon) proxyRemoteCAS(w http.ResponseWriter, r *http.Request, remote a
 		return
 	}
 	outReq.Header.Set("Connection", "close")
+	if rng := r.Header.Get("Range"); rng != "" {
+		outReq.Header.Set("Range", rng)
+	}
 	if err := outReq.Write(stream); err != nil {
 		http.Error(w, "upstream write failed", http.StatusBadGateway)
 		return

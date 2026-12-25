@@ -75,6 +75,11 @@ type Daemon struct {
 	// casMapMu serializes load-modify-save of per-AID cas-map.json.
 	casMapMu sync.Mutex
 
+	// casFlightMu guards casFlights (per-object-ID single-writer pull coordination).
+	casFlightMu  sync.Mutex
+	casFlights   map[[32]byte]*casFlight
+	casFetchHook func(ctx context.Context, local, remote a2al.Address, id [32]byte, dest, token string, liveOnly bool) error
+
 	// mboxStore is the persistent mailbox store (cross-restart dedup, TTL cleanup).
 	mboxStore *mailboxStore
 	// mboxStoreStop signals the background flush/cleanup goroutine to stop.
@@ -91,8 +96,13 @@ type Daemon struct {
 	// subMgr manages per-AID backoff poll timers for SSE subscribers.
 	subMgr *subscriptionManager
 
-	nodePublishMu  sync.Mutex
-	nodePublishSeq uint64 // last successfully published DHT seq for node identity
+	// nodePublishRunMu serializes node endpoint publish transactions (build
+	// latest payload → mint monotonic seq → DHT publish → update nodePublishSeq
+	// → persist node_publish.json). Never acquired by read paths like /status.
+	// Lock order: forcePublishMu → nodePublishRunMu → nodePublishMu (ns only).
+	nodePublishRunMu sync.Mutex
+	nodePublishMu    sync.Mutex
+	nodePublishSeq   uint64 // last successfully published DHT seq for node identity
 
 	publishMetaMu    sync.Mutex
 	nodeLastPublish  time.Time
@@ -156,21 +166,23 @@ type Daemon struct {
 	// Loaded once at startup; nil if cert generation fails (tunnel falls back to HTTP).
 	tunnelTLS *tls.Config
 
-	netMu                sync.Mutex
-	netStableFP          string
-	netPendingFP         string
-	netPendingAt         time.Time
-	netChangeTimes       []time.Time
-	nodePublishQuietTill time.Time
-	deferredEndpointEval bool
-	netChangeNotify      chan struct{} // confirmed network-change events (buffered)
-	netExternalTrigger   chan struct{} // host-OS network-change callback signal (buffered)
-	netExternalCoalesce  time.Duration // override for tests; 0 uses default netExternalCoalesce
-	netCascadeRunning    bool
-	netFingerprintFn     func() string
-	testNowFn            func() time.Time
-	testGuardRepublishFn func(context.Context)
-	testGuardCascadeFn   func(context.Context)
+	netMu                   sync.Mutex
+	netStableFP             string
+	netPendingFP            string
+	netPendingAt            time.Time
+	netChangeTimes          []time.Time
+	nodePublishQuietTill    time.Time
+	deferredEndpointEval    bool
+	netChangeNotify         chan struct{} // confirmed network-change events (buffered)
+	netExternalTrigger      chan struct{} // host-OS network-change callback signal (buffered)
+	netExternalCoalesce     time.Duration // override for tests; 0 uses default netExternalCoalesce
+	netCascadeRunning       bool
+	netFingerprintFn        func() string
+	netOutboundIPFn         func() (net.IP, net.IP)
+	testSetOfflineSuspectFn func(bool)
+	testNowFn               func() time.Time
+	testGuardRepublishFn    func(context.Context)
+	testGuardCascadeFn      func(context.Context)
 
 	// forcePublishMu prevents concurrent forcePublishNodeOnce calls from
 	// racing on nodePublishSeq. Callers TryLock and skip if already running.
@@ -180,9 +192,13 @@ type Daemon struct {
 	lastRebootstrapAt      time.Time
 	testMaybeRebootstrapFn func(context.Context) // if set, maybeRebootstrap calls this instead
 
-	// Endpoint publish/resolve overrides for tests (execAgentPublish stale-seq recovery).
+	// Endpoint publish/resolve overrides for tests (execAgentPublish stale-seq recovery
+	// and node/agent publish serialization tests).
+	testBuildEndpointPayload    func(ctx context.Context) (protocol.EndpointPayload, error)
+	testPublishEndpointBuilt    func(ctx context.Context, ep protocol.EndpointPayload, seq uint64, ttl uint32) error
 	testPublishEndpointForAgent func(ctx context.Context, agentAddr a2al.Address, seq uint64, ttl uint32) error
 	testResolveEndpoint         func(ctx context.Context, target a2al.Address) (*protocol.EndpointRecord, error)
+	testRepublishAgentServices  func(ctx context.Context, e *registry.Entry)
 
 	beacon *beaconManager
 
@@ -357,8 +373,8 @@ func New(cfg Config) (*Daemon, error) {
 		netChangeNotify:    make(chan struct{}, 1),
 		netExternalTrigger: make(chan struct{}, 1),
 		signalReady:        make(chan struct{}, 1),
-		beacon:          newBeaconManager(h.Node(), &nodeCfg, log),
-		demo:            newDemoManager(),
+		beacon:             newBeaconManager(h.Node(), &nodeCfg, log),
+		demo:               newDemoManager(),
 	}
 	d.wake = newWakeScheduler(d)
 	d.initRemoteAdmin()

@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"crypto/ed25519"
+	"net"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -77,6 +78,107 @@ func TestTriggerNetworkChange_CoalescesAndResetsFingerprint(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("runNetworkMonitor did not exit on cancel")
 	}
+}
+
+func TestTriggerNetworkChange_OfflineSuspectBehindDebounce(t *testing.T) {
+	t.Run("transient handover gap absorbed without OfflineSuspect", func(t *testing.T) {
+		var online atomic.Bool // false during initial handover gap
+		var suspectCalls atomic.Int32
+		fired := make(chan struct{}, 2)
+
+		d := &Daemon{
+			netExternalTrigger:  make(chan struct{}, 1),
+			netExternalCoalesce: 80 * time.Millisecond,
+			netOutboundIPFn: func() (net.IP, net.IP) {
+				if !online.Load() {
+					return nil, nil
+				}
+				return net.ParseIP("10.0.0.2"), net.ParseIP("2408:8409::1")
+			},
+			testSetOfflineSuspectFn: func(v bool) {
+				if v {
+					suspectCalls.Add(1)
+				}
+			},
+			testGuardCascadeFn: func(context.Context) {
+				fired <- struct{}{}
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.runNetworkMonitor(ctx)
+		}()
+
+		// First callback arrives during transient no-route gap (e.g. 62ms wlan0 -> ||).
+		d.TriggerNetworkChange()
+		time.Sleep(25 * time.Millisecond)
+		// Second callback arrives once new interface (5G) is up.
+		online.Store(true)
+		d.TriggerNetworkChange()
+
+		select {
+		case <-fired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for coalesced cascade")
+		}
+
+		if got := suspectCalls.Load(); got != 0 {
+			t.Fatalf("transient handover gap must not set OfflineSuspect, got %d calls", got)
+		}
+
+		cancel()
+		<-done
+	})
+
+	t.Run("persistent outage sets OfflineSuspect after debounce expiry", func(t *testing.T) {
+		var suspectCalls atomic.Int32
+		fired := make(chan struct{}, 2)
+
+		d := &Daemon{
+			netExternalTrigger:  make(chan struct{}, 1),
+			netExternalCoalesce: 60 * time.Millisecond,
+			netOutboundIPFn:     func() (net.IP, net.IP) { return nil, nil },
+			testSetOfflineSuspectFn: func(v bool) {
+				if v {
+					suspectCalls.Add(1)
+				}
+			},
+			testGuardCascadeFn: func(context.Context) {
+				fired <- struct{}{}
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			d.runNetworkMonitor(ctx)
+		}()
+
+		d.TriggerNetworkChange()
+		// Must not be set synchronously at 0ms before debounce expires.
+		if got := suspectCalls.Load(); got != 0 {
+			t.Fatalf("OfflineSuspect set prematurely at 0ms: %d calls", got)
+		}
+
+		select {
+		case <-fired:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for coalesced cascade")
+		}
+
+		if got := suspectCalls.Load(); got != 1 {
+			t.Fatalf("persistent outage must set OfflineSuspect once after coalesce, got %d", got)
+		}
+
+		cancel()
+		<-done
+	})
 }
 
 func TestExecResolve_IncludesSignalFields(t *testing.T) {

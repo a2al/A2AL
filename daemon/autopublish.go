@@ -67,10 +67,13 @@ func (d *Daemon) loadNodePublishState() (uint64, error) {
 	return st.Seq, nil
 }
 
-func (d *Daemon) saveNodePublishState() error {
-	d.nodePublishMu.Lock()
-	seq := d.nodePublishSeq
-	d.nodePublishMu.Unlock()
+// saveNodePublishState persists seq atomically to node_publish.json.
+// Callers must hold d.nodePublishRunMu so concurrent publishes cannot
+// overwrite the file with a smaller seq out of order.
+func (d *Daemon) saveNodePublishState(seq uint64) error {
+	if d.dataDir == "" {
+		return nil
+	}
 	b, err := json.MarshalIndent(nodePublishDisk{Seq: seq}, "", "  ")
 	if err != nil {
 		return err
@@ -80,6 +83,25 @@ func (d *Daemon) saveNodePublishState() error {
 		return err
 	}
 	return os.Rename(tmp, d.nodePublishPath())
+}
+
+func (d *Daemon) agentPubLock(aid a2al.Address) *sync.Mutex {
+	actual, _ := d.agentPubLocks.LoadOrStore(aid, &sync.Mutex{})
+	return actual.(*sync.Mutex)
+}
+
+func (d *Daemon) buildEndpointPayload(ctx context.Context) (protocol.EndpointPayload, error) {
+	if d.testBuildEndpointPayload != nil {
+		return d.testBuildEndpointPayload(ctx)
+	}
+	return d.h.BuildEndpointPayload(ctx)
+}
+
+func (d *Daemon) publishEndpointBuilt(ctx context.Context, ep protocol.EndpointPayload, seq uint64, ttl uint32) error {
+	if d.testPublishEndpointBuilt != nil {
+		return d.testPublishEndpointBuilt(ctx, ep, seq, ttl)
+	}
+	return d.h.PublishEndpointBuilt(ctx, ep, seq, ttl)
 }
 
 func endpointPayloadFingerprint(ep protocol.EndpointPayload) string {
@@ -146,35 +168,73 @@ func (d *Daemon) recordNodePublishTime() {
 	d.netMu.Unlock()
 }
 
-func (d *Daemon) publishNodeOnce(ctx context.Context) error {
+// publishNodeOnceWithFloor serializes node endpoint publishing behind
+// d.nodePublishRunMu so concurrent callers never mint the same seq or write
+// node_publish.json out of order. Payloads are built inside the critical
+// section so every published record reflects the latest local network state.
+//
+// When minFloor > 0 (network seq recovery), nextSeq = max(nodePublishSeq, minFloor) + 1.
+// When skipIfUnchanged is true (periodic/guard endpoint-change watch), if a
+// preceding publish already pushed an identical fingerprint, the redundant
+// publish is skipped and (0, nil) is returned.
+func (d *Daemon) publishNodeOnceWithFloor(ctx context.Context, minFloor uint64, skipIfUnchanged bool) (uint64, error) {
+	d.nodePublishRunMu.Lock()
+	defer d.nodePublishRunMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	// Build payload inside the critical section so we always publish the latest
+	// network state and never replay a stale pre-lock snapshot.
+	ep, err := d.buildEndpointPayload(ctx)
+	if err != nil {
+		return 0, err
+	}
+	fp := endpointPayloadFingerprint(ep)
+	if skipIfUnchanged {
+		d.publishMetaMu.Lock()
+		prev := d.lastEndpointsFP
+		d.publishMetaMu.Unlock()
+		if prev != "" && fp == prev {
+			return 0, nil
+		}
+	}
+
 	d.nodePublishMu.Lock()
-	nextSeq := d.nodePublishSeq + 1
+	base := d.nodePublishSeq
+	if minFloor > base {
+		base = minFloor
+	}
+	nextSeq := base + 1
 	d.nodePublishMu.Unlock()
 
-	// Build payload once: used for both publishing and fingerprint caching.
-	ep, err := d.h.BuildEndpointPayload(ctx)
-	if err != nil {
-		return err
+	if err := d.publishEndpointBuilt(ctx, ep, nextSeq, endpointRecordTTL); err != nil {
+		return 0, err
 	}
-	d.publishMetaMu.Lock()
-	d.lastEndpointsFP = endpointPayloadFingerprint(ep)
-	d.publishMetaMu.Unlock()
 
-	if err := d.h.PublishEndpointBuilt(ctx, ep, nextSeq, endpointRecordTTL); err != nil {
-		return err
-	}
+	d.publishMetaMu.Lock()
+	d.lastEndpointsFP = fp
+	d.publishMetaMu.Unlock()
 
 	d.nodePublishMu.Lock()
 	d.nodePublishSeq = nextSeq
 	d.nodePublishMu.Unlock()
 
-	if err := d.saveNodePublishState(); err != nil {
+	if err := d.saveNodePublishState(nextSeq); err != nil && d.log != nil {
 		d.log.Warn("node publish state save", "err", err)
 	}
 
 	d.recordNodePublishTime()
-	d.log.Info("node endpoint published to DHT", "seq", nextSeq)
-	return nil
+	if d.log != nil {
+		d.log.Info("node endpoint published to DHT", "seq", nextSeq)
+	}
+	return nextSeq, nil
+}
+
+func (d *Daemon) publishNodeOnce(ctx context.Context) error {
+	_, err := d.publishNodeOnceWithFloor(ctx, 0, false)
+	return err
 }
 
 func (d *Daemon) maybeRepublishNodeOnEndpointChange(ctx context.Context) {
@@ -184,8 +244,16 @@ func (d *Daemon) maybeRepublishNodeOnEndpointChange(ctx context.Context) {
 		d.netMu.Unlock()
 		return
 	}
+	// While a network-change cascade is running, it owns endpoint refresh and
+	// forcePublishNodeOnce; skip redundant 45 s probing and direct publishing.
+	d.netMu.Lock()
+	cascadeRunning := d.netCascadeRunning
+	d.netMu.Unlock()
+	if cascadeRunning {
+		return
+	}
 	pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	ep, err := d.h.BuildEndpointPayload(pctx)
+	ep, err := d.buildEndpointPayload(pctx)
 	cancel()
 	if err != nil {
 		d.netMu.Lock()
@@ -209,25 +277,35 @@ func (d *Daemon) maybeRepublishNodeOnEndpointChange(ctx context.Context) {
 	d.netMu.Lock()
 	if deferNow, reason := d.shouldDeferNodePublishLocked(d.now()); deferNow {
 		d.netMu.Unlock()
-		d.log.Debug("node republish deferred", "reason", reason)
+		if d.log != nil {
+			d.log.Debug("node republish deferred", "reason", reason)
+		}
 		return
 	}
 	d.netMu.Unlock()
 
-	// Endpoint (IP/port) changed: republish node record immediately.
+	// Endpoint (IP/port) changed: republish node record. Re-checks fingerprint
+	// under nodePublishRunMu (skipIfUnchanged=true) so if a concurrent publish
+	// already pushed the latest state, we skip without redundant DHT traffic.
 	pubCtx, pubCancel := context.WithTimeout(ctx, 90*time.Second)
-	if err := d.publishNodeOnce(pubCtx); err != nil {
-		d.log.Debug("node republish on endpoint change", "err", err)
+	seq, err := d.publishNodeOnceWithFloor(pubCtx, 0, true)
+	pubCancel()
+	if err != nil {
+		if d.log != nil {
+			d.log.Debug("node republish on endpoint change", "err", err)
+		}
 		d.netMu.Lock()
 		d.deferredEndpointEval = true
 		d.netMu.Unlock()
-		pubCancel()
 		return
 	}
-	pubCancel()
 	d.netMu.Lock()
 	d.deferredEndpointEval = false
 	d.netMu.Unlock()
+	if seq == 0 {
+		// Another publish already pushed this exact latest state.
+		return
+	}
 
 	// Also push updated endpoint to all registered agents so their records
 	// reflect the new address without waiting for the next periodic tick.
@@ -323,15 +401,27 @@ func (d *Daemon) forcePublishNodeOnce(ctx context.Context) bool {
 }
 
 func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
-	// Per-AID try-lock: if a publish is already in flight for this agent,
-	// skip rather than race (concurrent callers would compute the same nextSeq
-	// and one would receive ErrStaleRecord, incorrectly marking the agent as migrated).
-	actual, _ := d.agentPubLocks.LoadOrStore(aid, &sync.Mutex{})
-	mu := actual.(*sync.Mutex)
+	// Per-AID try-lock: if a publish (auto or manual execAgentPublish) is
+	// already in flight for this agent, skip rather than race (concurrent
+	// callers would compute the same nextSeq and one would receive
+	// ErrStaleRecord, incorrectly marking the agent as migrated).
+	//
+	// Scope: the lock covers ONLY the monotonic e.Seq endpoint publish +
+	// registry persistence and is released immediately before
+	// republishAgentServices (profile/topic use UnixNano and may take up to
+	// 120 s) so manual POST /publish is never blocked by service fan-out.
+	mu := d.agentPubLock(aid)
 	if !mu.TryLock() {
 		return
 	}
-	defer mu.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			mu.Unlock()
+		}
+	}
+	defer unlock()
 
 	// Re-read the entry so we always use the latest persisted seq, even when
 	// the caller passed a value-copy snapshot (e.g. service.go snap := *e).
@@ -344,8 +434,12 @@ func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
 	if !d.agentAliveForRepublish(e) {
 		return
 	}
+	publishEP := d.h.PublishEndpointForAgent
+	if d.testPublishEndpointForAgent != nil {
+		publishEP = d.testPublishEndpointForAgent
+	}
 	nextSeq := e.Seq + 1
-	if err := d.h.PublishEndpointForAgent(ctx, aid, nextSeq, endpointRecordTTL); err != nil {
+	if err := publishEP(ctx, aid, nextSeq, endpointRecordTTL); err != nil {
 		if errors.Is(err, dht.ErrStaleRecord) {
 			// Network has a higher seq: another node has taken over publishing for this agent.
 			// Set zero sentinel to suppress both heartbeat and TCP-probe paths until the
@@ -356,9 +450,13 @@ func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
 			}
 			d.heartbeatAt[aid] = time.Time{}
 			d.heartbeatMu.Unlock()
-			d.log.Info("agent auto-republish stopped: stale record, agent may have migrated", "aid", aid.String())
+			if d.log != nil {
+				d.log.Info("agent auto-republish stopped: stale record, agent may have migrated", "aid", aid.String())
+			}
 		} else {
-			d.log.Debug("agent auto-republish", "aid", aid.String(), "err", err)
+			if d.log != nil {
+				d.log.Debug("agent auto-republish", "aid", aid.String(), "err", err)
+			}
 		}
 		return
 	}
@@ -372,19 +470,30 @@ func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
 	e2.Seq = nextSeq
 	if err := d.reg.Put(e2); err != nil {
 		d.regMu.Unlock()
-		d.log.Warn("agent republish persist", "err", err)
+		if d.log != nil {
+			d.log.Warn("agent republish persist", "err", err)
+		}
 		return
 	}
 	d.recordAgentPublishTime(aid)
-	d.log.Debug("agent endpoint republished", "aid", aid.String(), "seq", nextSeq)
+	if d.log != nil {
+		d.log.Debug("agent endpoint republished", "aid", aid.String(), "seq", nextSeq)
+	}
 	snap := *e2
 	d.regMu.Unlock()
 
-	// DHT IO must not hold regMu — same split as execAgentPublish.
+	// Release per-AID endpoint seq lock BEFORE slow profile/topic fan-out.
+	unlock()
+
+	// DHT IO must not hold regMu or agentPubLocks — same split as execAgentPublish.
 	d.republishAgentServices(ctx, &snap)
 }
 
 func (d *Daemon) republishAgentServices(ctx context.Context, e *registry.Entry) {
+	if d.testRepublishAgentServices != nil {
+		d.testRepublishAgentServices(ctx, e)
+		return
+	}
 	// Re-publish RecType 0x02 sovereign profile alongside topic records.
 	if pubErr := d.publishAgentProfile(ctx, e); pubErr != nil {
 		d.log.Debug("agent profile republish", "aid", e.AID.String(), "err", pubErr)
@@ -513,21 +622,27 @@ func (d *Daemon) initialAutoPublish(ctx context.Context) {
 
 // recoverSeqFromNetwork resolves the node's own AID from the DHT and, if the
 // network holds a higher seq than our current local value (e.g. after losing
-// the persistence file), immediately republishes at networkSeq+1 so the record
-// is accepted by all peers without waiting for TTL expiry.
+// the persistence file), immediately republishes at max(local, networkSeq)+1
+// inside the single publishNodeOnceWithFloor critical section so in-flight
+// publishes cannot race or regress memory/disk seq.
 func (d *Daemon) recoverSeqFromNetwork(ctx context.Context) {
-	// FindRecords checks the local store before querying the network, so without
-	// real DHT peers the resolved record is our own just-written local entry —
-	// not a true "network" value. Bail out early to avoid a spurious republish.
-	if len(d.h.Node().BootstrapCandidateAddrs(1)) == 0 {
-		return
+	resolveEP := d.h.Resolve
+	if d.testResolveEndpoint != nil {
+		resolveEP = d.testResolveEndpoint
+	} else {
+		// FindRecords checks the local store before querying the network, so without
+		// real DHT peers the resolved record is our own just-written local entry —
+		// not a true "network" value. Bail out early to avoid a spurious republish.
+		if len(d.h.Node().BootstrapCandidateAddrs(1)) == 0 {
+			return
+		}
 	}
 
 	rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	er, err := d.h.Resolve(rctx, d.nodeAddr)
-	if err != nil {
+	er, err := resolveEP(rctx, d.nodeAddr)
+	if err != nil || er == nil {
 		// DHT lookup failed (e.g. no peers yet); nothing to recover.
 		return
 	}
@@ -541,15 +656,15 @@ func (d *Daemon) recoverSeqFromNetwork(ctx context.Context) {
 		return
 	}
 
-	// Network has a higher seq: update local state and republish.
-	d.log.Info("seq recovery: network ahead, republishing", "network_seq", er.Seq, "local_seq", local)
-	d.nodePublishMu.Lock()
-	d.nodePublishSeq = er.Seq
-	d.nodePublishMu.Unlock()
-
+	// Pass er.Seq as minFloor into publishNodeOnceWithFloor rather than mutating
+	// nodePublishSeq outside nodePublishRunMu (prevents deadlock and ensures
+	// monotonic in-memory + disk seq even if another publish is in flight).
+	if d.log != nil {
+		d.log.Info("seq recovery: network ahead, republishing", "network_seq", er.Seq, "local_seq", local)
+	}
 	pubCtx, pubCancel := context.WithTimeout(ctx, 90*time.Second)
 	defer pubCancel()
-	if err := d.publishNodeOnce(pubCtx); err != nil {
+	if _, err := d.publishNodeOnceWithFloor(pubCtx, er.Seq, false); err != nil && d.log != nil {
 		d.log.Warn("seq recovery republish", "err", err)
 	}
 }

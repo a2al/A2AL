@@ -6,10 +6,12 @@ package daemon
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -18,6 +20,11 @@ import (
 	"github.com/a2al/a2al/host"
 	"github.com/quic-go/quic-go"
 )
+
+// errCASPartReset signals that an existing .part was invalidated and removed
+// (e.g. 416 offset mismatch or full-file SHA-256 mismatch after resume), so the
+// caller may retry once cleanly from byte 0.
+var errCASPartReset = errors.New("cas: part reset")
 
 // acceptCAS handles a stream whose a2cs magic has already been consumed.
 // Admission and ACL match a2s1; the remainder is HTTP/1.1 answered by the
@@ -122,7 +129,7 @@ func (d *Daemon) serveCASHTTPAuth(rw io.ReadWriter, aid, remote a2al.Address, to
 		http.Error(out, "forbidden", http.StatusForbidden)
 		return
 	}
-	if d.serveCASFile(out, aid, id, req.Method) && (req.Method == http.MethodGet || req.Method == "") {
+	if d.serveCASFile(out, req, aid, id) && (req.Method == http.MethodGet || req.Method == "") {
 		d.noteCASServed(aid, remote, id)
 	}
 }
@@ -161,12 +168,26 @@ func (s *streamResponseWriter) WriteHeader(code int) {
 	_, _ = s.w.Write([]byte(b.String()))
 }
 
+func closeStreamOnCancel(ctx context.Context, s io.Closer) func() bool {
+	return context.AfterFunc(ctx, func() {
+		if cr, ok := s.(interface{ CancelRead(quic.StreamErrorCode) }); ok {
+			cr.CancelRead(0)
+		}
+		if dl, ok := s.(interface{ SetDeadline(time.Time) error }); ok {
+			_ = dl.SetDeadline(time.Now())
+		}
+		_ = s.Close()
+	})
+}
+
 func (d *Daemon) fetchCASToFile(ctx context.Context, local, remote a2al.Address, id [32]byte, dest, token string) error {
 	stream, err := d.dialCAS(ctx, local, remote, token)
 	if err != nil {
 		return err
 	}
 	defer stream.Close()
+	stop := closeStreamOnCancel(ctx, stream)
+	defer stop()
 	return copyCASHTTP(stream, id, dest)
 }
 
@@ -183,15 +204,26 @@ func (d *Daemon) fetchCASToFileLive(ctx context.Context, local, remote a2al.Addr
 		return err
 	}
 	defer stream.Close()
+	stop := closeStreamOnCancel(ctx, stream)
+	defer stop()
 	return copyCASHTTP(stream, id, dest)
 }
 
 func copyCASHTTP(stream io.ReadWriter, id [32]byte, dest string) error {
+	part := dest + ".part"
+	var offset int64
+	if st, err := os.Stat(part); err == nil && !st.IsDir() {
+		offset = st.Size()
+	}
+
 	req, err := http.NewRequest(http.MethodGet, "http://cas"+group.CASPath(id), nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Connection", "close")
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
 	if err := req.Write(stream); err != nil {
 		return err
 	}
@@ -200,8 +232,51 @@ func copyCASHTTP(stream io.ReadWriter, id [32]byte, dest string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return writeCASFull(resp.Body, resp.ContentLength, dest, id)
+
+	case http.StatusPartialContent:
+		if offset <= 0 {
+			return fmt.Errorf("cas: unexpected 206 without local offset")
+		}
+		start, end, total, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || start != offset {
+			return fmt.Errorf("cas: unusable 206 Content-Range %q for offset %d", resp.Header.Get("Content-Range"), offset)
+		}
+		wantSpan := end - start + 1
+		written, err := appendCASPart(resp.Body, part, offset, wantSpan)
+		if err != nil {
+			// Short read / broken stream: keep .part for next resume.
+			return fmt.Errorf("cas: interrupted resume at %d/%d: %w", offset+written, total, err)
+		}
+		newSize := offset + written
+		if newSize < total {
+			// Server sent a valid partial sub-range before EOF; keep .part.
+			return fmt.Errorf("cas: partial range %d/%d", newSize, total)
+		}
+		if err := finalizeCASPart(part, dest, id); err != nil {
+			return fmt.Errorf("%w: %v", errCASPartReset, err)
+		}
+		return nil
+
+	case http.StatusRequestedRangeNotSatisfiable:
+		if offset <= 0 {
+			return fmt.Errorf("cas: remote status %d", resp.StatusCode)
+		}
+		total, ok := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range"))
+		if ok && offset == total {
+			if err := finalizeCASPart(part, dest, id); err == nil {
+				return nil
+			}
+			// finalizeCASPart already deleted the bad .part.
+			return errCASPartReset
+		}
+		_ = os.Remove(part)
+		return errCASPartReset
+
+	default:
 		return fmt.Errorf("cas: remote status %d", resp.StatusCode)
 	}
-	return writeCASFile(resp.Body, dest, id)
 }

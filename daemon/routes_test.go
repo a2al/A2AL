@@ -522,3 +522,160 @@ func TestAPI_touchHeartbeat_nilMapSafe(t *testing.T) {
 		t.Fatal("missing entry")
 	}
 }
+
+func TestAPI_aidProxy_auth(t *testing.T) {
+	var gotAuth, gotCT string
+	var gotBodyLen int
+	var hits int
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		gotAuth = r.Header.Get("Authorization")
+		gotCT = r.Header.Get("Content-Type")
+		b, _ := io.ReadAll(r.Body)
+		gotBodyLen = len(b)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer backend.Close()
+
+	setupDaemon := func(t *testing.T, token string, reqLocal bool) (*Daemon, a2al.Address, *httptest.Server) {
+		t.Helper()
+		d := newTestDaemon(t)
+		d.cfg.APIToken = token
+		d.cfg.RequireLocalToken = reqLocal
+		aid := newTestAgent(t, d)
+		e := d.reg.Get(aid)
+		e.ServiceTCP = backend.Listener.Addr().String()
+		srv := httptest.NewServer(d.routes())
+		t.Cleanup(srv.Close)
+		return d, aid, srv
+	}
+
+	t.Run("require_local_token_rejects_missing_bearer", func(t *testing.T) {
+		hits = 0
+		_, aid, srv := setupDaemon(t, "secret", true)
+		resp, err := http.Get(srv.URL + "/aid/" + aid.String() + "/ping")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("want 401, got %d", resp.StatusCode)
+		}
+		if hits != 0 {
+			t.Fatalf("backend should not be reached on 401, got %d hits", hits)
+		}
+	})
+
+	t.Run("require_local_token_rejects_bad_host", func(t *testing.T) {
+		hits = 0
+		_, aid, srv := setupDaemon(t, "secret", true)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/aid/"+aid.String()+"/ping", nil)
+		req.Host = "evil.example.com"
+		req.Header.Set("Authorization", "Bearer secret")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("want 400, got %d", resp.StatusCode)
+		}
+		if hits != 0 {
+			t.Fatalf("backend should not be reached on 400, got %d hits", hits)
+		}
+	})
+
+	t.Run("require_local_token_strips_daemon_token_and_allows_large_non_json", func(t *testing.T) {
+		hits = 0
+		gotAuth, gotCT, gotBodyLen = "sentinel", "", 0
+		_, aid, srv := setupDaemon(t, "secret", true)
+		const payloadSize = (1 << 20) + 16384 // > 1 MiB control-plane cap
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/aid/"+aid.String()+"/upload", bytes.NewReader(bytes.Repeat([]byte("a"), payloadSize)))
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", "text/plain")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("want 200, got %d", resp.StatusCode)
+		}
+		if hits != 1 {
+			t.Fatalf("want 1 backend hit, got %d", hits)
+		}
+		if gotAuth != "" {
+			t.Fatalf("daemon APIToken leaked upstream: Authorization=%q", gotAuth)
+		}
+		if gotCT != "text/plain" {
+			t.Fatalf("want Content-Type text/plain, got %q", gotCT)
+		}
+		if gotBodyLen != payloadSize {
+			t.Fatalf("want body len %d, got %d", payloadSize, gotBodyLen)
+		}
+	})
+
+	t.Run("loopback_default_passthrough_preserves_upstream_authorization", func(t *testing.T) {
+		hits = 0
+		gotAuth = ""
+		_, aid, srv := setupDaemon(t, "secret", false)
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/aid/"+aid.String()+"/api", nil)
+		req.Header.Set("Authorization", "Bearer remote-service-token")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("want 200, got %d", resp.StatusCode)
+		}
+		if gotAuth != "Bearer remote-service-token" {
+			t.Fatalf("desktop loopback passthrough should preserve upstream Authorization, got %q", gotAuth)
+		}
+	})
+
+	t.Run("remote_caller_requires_token_and_strips_it", func(t *testing.T) {
+		hits = 0
+		gotAuth = "sentinel"
+		d, aid, _ := setupDaemon(t, "secret", false)
+		h := d.routes()
+
+		// Without token → 401.
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "http://203.0.113.10:2121/aid/"+aid.String()+"/ping", nil)
+		req.RemoteAddr = "203.0.113.5:54321"
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("remote without token: want 401, got %d", rec.Code)
+		}
+		if hits != 0 {
+			t.Fatalf("backend should not be hit without token, got %d", hits)
+		}
+
+		// With token → 200 and Authorization stripped upstream.
+		rec2 := httptest.NewRecorder()
+		req2 := httptest.NewRequest(http.MethodGet, "http://203.0.113.10:2121/aid/"+aid.String()+"/ping", nil)
+		req2.RemoteAddr = "203.0.113.5:54321"
+		req2.Header.Set("Authorization", "Bearer secret")
+		h.ServeHTTP(rec2, req2)
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("remote with token: want 200, got %d", rec2.Code)
+		}
+		if gotAuth != "" {
+			t.Fatalf("remote daemon APIToken leaked upstream: Authorization=%q", gotAuth)
+		}
+	})
+
+	t.Run("webui_static_stays_open_when_require_local_token", func(t *testing.T) {
+		_, _, srv := setupDaemon(t, "secret", true)
+		resp, err := http.Get(srv.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("WebUI root should stay accessible without token: want 200, got %d", resp.StatusCode)
+		}
+	})
+}
