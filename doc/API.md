@@ -62,18 +62,19 @@ Wildcard `ListenAddr` / `QUICListenAddr` (`:4121`, `0.0.0.0:port`) bind **dual-s
 | `BuildEndpointPayload` | Candidates only; no STORE. |
 | `SymmetricNATReachabilityHint` | Non-empty when NAT looks symmetric (relay may still be needed). |
 | `RegisterAgent` / `RegisterDelegatedAgent` / `UnregisterAgent` / `RegisteredAgents` | Extra AIDs on one listener. |
+| `SetBidirectionalStreams` / `PeerBidirectional` | Advertise or check `a2r2` `0x09` support for reverse whitelisted protocol streams on a live outbound connection. |
 | `SendMailbox` / `PollMailbox` (+ `ForAgent`) | Encrypted notes. |
 | `RegisterTopic(s)` / `SearchTopic(s)` (+ `ForAgent`) | Capability rendezvous. |
 | `StartDebugHTTP` / `DebugHTTPHandler` | Read-only JSON. |
 | `Close` | QUIC, mux, DHT, UPnP cleanup. |
 
-`AgentConn` embeds `quic.Connection` with `Local` / `Remote` AIDs.
+`AgentConn` embeds `quic.Connection` with `Local` / `Remote` AIDs (verified via mTLS, including delegation extension signature, expiry, and delegated AID binding) and `IsRelayed`.
 
 ### Agent-route
 
 After TLS, the client writes **4-byte magic + 21-byte target AID** on stream 0.
 
-- **`a2r2`** (current): length-prefixed control messages, then both sides FIN that stream; data uses later streams. `host` implements this.
+- **`a2r2`** (current): length-prefixed control messages (including optional `0x09 BidirectionalStreams` for reverse whitelisted protocol streams), then both sides FIN that stream; data uses later streams. `host` implements this.
 - **`a2r1`**: still accepted inbound (frame only).
 
 TLS SNI is a secondary hint when several agents share a listener.
@@ -138,6 +139,19 @@ Suggested bind: `dht.DebugHTTPAddr` (`127.0.0.1:2634`) for a library `Host`/`Nod
 ## `natsense`
 
 `Sense()`: `TrustedUDP` / `TrustedUDPAll` (v4 and v6), `InferNATType`, `InferV6Reach`. Lower `MinAgreeing` for tiny test nets.
+
+---
+
+## Mobile bridge (`mobile`)
+
+Package `github.com/a2al/a2al/mobile` exposes the daemon to Android and iOS via `gomobile bind` (with Android 11+ compatible network-interface enumeration via `internal/netif`).
+
+| Function | Role |
+|----------|------|
+| `Start(dataDir)` / `Stop()` | Launch or gracefully shut down the embedded daemon. |
+| `WebUIAddr()` | Local HTTP base URL (e.g. `http://127.0.0.1:2121`) for WebView / REST access. |
+| `IsRunning()` | Report whether the embedded daemon is active. |
+| `NotifyNetworkChanged()` | Forward host-OS network callbacks (Android `ConnectivityManager.NetworkCallback`, iOS `NWPathMonitor`) into the daemon's coalesced `TriggerNetworkChange()` recovery pipeline. |
 
 ---
 

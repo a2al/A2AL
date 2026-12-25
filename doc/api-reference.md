@@ -17,7 +17,7 @@ If `api_token` is set: non-loopback needs `Authorization: Bearer <token>`. Loopb
 
 JSON bodies on the management API are capped at **1 MiB**. Fetch response bodies are capped at **4 MiB** (`truncated: true` if cut). CAS `POST /agents/{aid}/cas` streams and has no JSON cap.
 
-AID gateway `GET /aid/…` is **not** the management API: no bearer token; remote object/HTTP access uses that AID’s ACL.
+AID gateway `/aid/…` enforces the **same** Host-header and `api_token` / `require_local_token` auth gate as the management API (when a local `api_token` is required and verified, the daemon strips `Authorization` before forwarding so the local token is never sent to remote AIDs). Unlike the management API, `/aid/…` has no 1 MiB body cap or JSON `Content-Type` rule; remote object/HTTP access uses the **node** identity and that AID’s ACL (no `access_token`).
 
 ---
 
@@ -97,6 +97,7 @@ POST /discover
 
 ```http
 POST /resolve/{aid}
+# → {address, endpoints, nat_type, timestamp, seq, ttl, signal?, signals?}
 GET  /resolve/{aid}/records?type=0
 
 POST /fetch/{aid}
@@ -146,24 +147,26 @@ POST /agents/{aid}/mailbox/poll
 | `POST` | `/agents/{aid}/chat/refuse` | `{"peer"}` |
 | `POST` | `/agents/{aid}/chat/remove` | `{"peer"}` |
 | `POST` | `/agents/{aid}/chat/block` | `{"peer"}` |
-| `POST` | `/agents/{aid}/chat/send` | `{"peer","text?"}` plus `path` **or** `object_id` (not both) |
+| `POST` | `/agents/{aid}/chat/send` | `{"peer","text?","name?"}` plus `path` **or** `object_id` (not both) → `{epoch, seq, status}` |
 | `POST` | `/agents/{aid}/chat/mark-read` | `{"peer","scanned_to?"}` |
 | `GET` | `/agents/{aid}/chat/contacts` | friends / `out_pending` / `in_pending` |
-| `GET` | `/agents/{aid}/chat/peers/{peer}` | `?after_seq` `&limit` → `{entries, scanned_to, has_more, has_older, total, read_cursor, unread_count}`. Omit `after_seq` → newest page; `after_seq=0` → oldest. `has_more` = newer after `scanned_to`; `has_older` = window starts after idx 1 |
+| `GET` | `/agents/{aid}/chat/peers/{peer}` | `?after_seq` `&limit` → `{entries, scanned_to, has_more, has_older, total, read_cursor, unread_count}`. Each entry carries `(epoch, seq)` as message identity (`legacy_conflict` if a pre-epoch peer collided on `epoch=0`; `fetched` lists peers served a file); page with `scanned_to`. Omit `after_seq` → newest page; `after_seq=0` → oldest. `has_more` = newer after `scanned_to`; `has_older` = window starts after idx 1 |
 
 Invite first; send without it → `not_friends`.
 
 ### Wake bind
 
+All `/agents/{aid}/wake*` endpoints are **loopback-only** (`403` from non-loopback).
+
 | Method | Path | Body / Notes |
 |--------|------|------|
-| `GET` `PUT` `DELETE` | `/agents/{aid}/wake` | PUT: `{"cmd","via?","args?","cwd?","session_cwd?","cap?"}`. `via`: `exec` (default, stdin JSON) or `acp` (ACP JSON-RPC stdio). |
+| `GET` `PUT` `DELETE` | `/agents/{aid}/wake` | PUT: `{"cmd","via?","args?","cwd?","session_cwd?","cap?"}`. `via`: `exec` (default; JSON coordinates on stdin, `{{handle}}` substituted in `args`) or `acp` (ACP JSON-RPC over stdio). |
 | `POST` | `/agents/{aid}/wake/test` | `{}` — fires the binding immediately |
-| `GET` `PUT` `DELETE` | `/agents/{aid}/wake/handle` | PUT: `{"handle"}` |
+| `GET` `PUT` `DELETE` | `/agents/{aid}/wake/handle` | PUT: `{"handle"}` — opaque resume token |
 
-`cap`: soft ACP token budget — sends `session/cancel` on overflow and waits for the agent to finish its turn. `wake status` returns `last.pid`, `last.session_id`, `last.step`, `last.error`.
+Triggers: `chat.received`, `chat.invites`, `group.mentioned`, `mailbox.received` (debounced and batched per AID). `cap`: soft ACP per-turn token budget (defaults to `wake.acp_cap` = `50000` in `config.toml`) — sends `session/cancel` on overflow and waits for the agent to finish its turn. `GET /agents/{aid}/wake` (`wake status`) returns `last.pid`, `last.session_id`, `last.step`, `last.error`, and ACP `last.cost`.
 
-### Rooms (inspect vs write)
+### Rooms
 
 Read-only REST (looking does not count as heartbeat):
 
@@ -173,7 +176,14 @@ Read-only REST (looking does not count as heartbeat):
 | `GET` | `/agents/{aid}/groups/{group_id}` | Head / counters |
 | `GET` | `/agents/{aid}/groups/{group_id}/entries` | `?after_seq` `&limit` (default and max 50). No kind/author filters on this path |
 
-Write path: MCP `group_*` or `POST /mcp/call` (CLI `a2al group`). Inspect does **not** record heartbeat.
+Write REST (counts as heartbeat):
+
+| Method | Path | Body / Notes |
+|--------|------|--------------|
+| `POST` | `/agents/{aid}/groups/{group_id}/append` | `{"text"}` **or** `{"object_id","name?"}` (mutually exclusive) → `{entry_id, seq}` |
+| `POST` | `/agents/{aid}/groups/{group_id}/leave` | `{}` → `{ok:true}` (creator cannot leave → `409`) |
+
+Other room operations (`create`, `invite`, `join`, `retract`, `members`, `mark_read`, `sync`, filters): MCP `group_*` or `POST /mcp/call` (CLI `a2al group`).
 
 ### Objects (CAS)
 
@@ -183,10 +193,11 @@ Content-Type: application/octet-stream
 <bytes>
 # requires files_root; → {object_id, size, name, url}
 
+GET|HEAD /agents/{aid}/cas/{object_id}?hint=<aid>&force=1
 GET|HEAD /aid/{holder}/cas/{object_id}
 ```
 
-Remote reads: the holder serves only if the requester still belongs to the chat or group that published the object. Identity-level public/allow does not release files. App download is identity get `GET /agents/{aid}/cas/{object_id}` (API token). Writes are local-only (API token). `group_object_put` with `path` can hash in place without copying when the file is visible to `a2ald`.
+Remote reads: the holder serves an object only if the requester belongs to the chat or group that published it (identity-level `public`/`allow` ACL does not release files; deny-listed peers are blocked). CAS reads support RFC 9110 single-byte `Range` requests (`Accept-Ranges: bytes`, `ETag`, `206 Partial Content`, `416 Range Not Satisfiable`). Interrupted remote pulls keep partial `.part` progress, resume automatically on retry, verify full-file SHA-256 on completion, and deduplicate concurrent pulls of the same object. Prefer identity get `GET /agents/{aid}/cas/{object_id}` (API token) over `GET /aid/{holder}/cas/{object_id}`. Writes are local-only (API token); `group_object_put` with `path` hashes in place without copying when the file is visible to `a2ald`.
 
 ### ACL (agent HTTP / objects)
 
@@ -206,7 +217,7 @@ Does not gate notes, DHT, or chat.
 - HTTP: `GET /agents/{aid}/events` (SSE). Replay: `?last_event_id=N` or `Last-Event-ID`. Omit the cursor for live only. `after_seq` on this URL is `400`. Filter: `?types=chat.unread,mailbox.received` (comma). `GET /events` is node-wide.
 - Poll: MCP `a2al_events_poll` (`after_seq`, not `last_event_id`) or `POST /mcp/call`.
 
-On subscribe, `event: pending` may appear **without** `id`: local counts such as `{"<aid>":{"mailbox":1,"chat_invites":0,"chat_unread":2}}`. Log events: `mailbox.received`, `group.unread`, `group.mentioned`, `group.appended` (own write), `chat.invites` (`count` + `peers`), `chat.unread`, `chat.received`. Events are doorbells; mailbox / chat log / room log are source of truth.
+On subscribe, `event: pending` may appear **without** `id`: local counts such as `{"<aid>":{"mailbox":1,"chat_invites":0,"chat_unread":2}}`. Log events: `mailbox.received`, `group.unread`, `group.mentioned`, `group.appended` (own write), `chat.invites` (`count` + `peers`), `chat.unread`, `chat.received` (`{peer, epoch, seq}`). Events are doorbells; mailbox / chat log / room log are source of truth.
 
 ### Node: remote admin, address book, AID gateway
 
@@ -216,7 +227,7 @@ On subscribe, `event: pending` may appear **without** `id`: local counts such as
 | `POST` | `/node/remote-admin/allow` / `deny` | `{"aid"}` or allow `{"secret"}` |
 | `DELETE` | `/node/remote-admin/allow/{id}` / `deny/{id}` | |
 | `GET` `PUT` | `/node/address-book` | `{aliases:{aid:label}, favorites:[{id,aid,skill,protocols,addedAt}]}` |
-| `GET` | `/aid/{AID}/{path}` | Forwards any HTTP method except CONNECT. Uses the **node** identity; **no** `access_token`. ACL-gated peers: `POST /fetch` |
+| `GET` | `/aid/{AID}/{path}` | Forwards any HTTP method except CONNECT. Same Host/`api_token` auth gate as management API (strips local Bearer token before forwarding); no 1 MiB cap. Uses the **node** identity; **no** `access_token`. ACL-gated peers: `POST /fetch` |
 | `GET` | `/debug/identity` `/debug/routing` `/debug/store` `/debug/stats` `/debug/host` | DHT / NAT / bind |
 | `POST` | `/mcp/call` | `{"tool":"group_create","args":{…}}` → tool JSON; tool errors **422** |
 | | `/mcp/` | Streamable HTTP MCP |
@@ -247,7 +258,7 @@ Required fields in **bold**. `aid` on every `chat_*` / `group_*` is the **local*
 | `a2al_agent_get` / `_probe` / `_publish` / `_heartbeat` / `_delete` | **aid** |
 | `a2al_agent_patch` | **aid**, `service_tcp`, `operational_private_key_hex?` |
 | `a2al_agent_publish_record` | **aid**, **rec_type**, **payload_base64**, `ttl?` |
-| `a2al_resolve` | **aid** |
+| `a2al_resolve` | **aid** → `{address, endpoints, nat_type, timestamp, seq, ttl, signal?, signals?}` |
 | `a2al_resolve_records` | **aid**, `type` (0 = all) |
 | `a2al_discover` | **services[]**, `filter.protocols?`, `filter.tags?` |
 | `a2al_service_register` | **aid**, **services[]**, `name`, `protocols[]`, `tags[]`, `brief`, `meta`, `ttl` |
@@ -260,6 +271,7 @@ Required fields in **bold**. `aid` on every `chat_*` / `group_*` is the **local*
 | `a2al_mailbox_list` | **aid** — look; does not consume |
 | `a2al_mailbox_poll` | **aid** — take; removes |
 | `a2al_events_poll` | **aid**, `after_seq` (0 = start of buffer) |
+| `a2al_wake_handle` | **aid**, `handle?` (set), `clear?` (boolean; omit both to read) |
 
 `a2al_events_poll` → `{events, last_seq, oldest_seq, truncated}`. Next call: `after_seq = last_seq`. If `truncated`, reset to 0.
 
@@ -269,8 +281,8 @@ Required fields in **bold**. `aid` on every `chat_*` / `group_*` is the **local*
 |------|------------|
 | `chat_request` | **peer**, `note?` |
 | `chat_accept` / `chat_refuse` / `chat_remove` / `chat_block` | **peer** |
-| `chat_send` | **peer**, `text?`, `path` **or** `object_id` |
-| `chat_read` | **peer**, `after_seq?`, `limit?` (default 50) → page with `scanned_to`. Omit `after_seq` → newest page; `after_seq=0` → oldest. Cursor is `scanned_to`, not entry `seq`. `has_more` = newer; `has_older` = older left of the window |
+| `chat_send` | **peer**, `text?`, `name?`, `path` **or** `object_id` → `{epoch, seq, status}` |
+| `chat_read` | **peer**, `after_seq?`, `limit?` (default 50) → page with `scanned_to`. Entries carry `(epoch, seq)` as message identity; cursor is `scanned_to`, not entry `seq`. Omit `after_seq` → newest page; `after_seq=0` → oldest. `has_more` = newer; `has_older` = older left of the window |
 | `chat_mark_read` | **peer**, `scanned_to` (0 / omit = all currently in the log) |
 | `chat_contacts` | (aid only) |
 

@@ -78,9 +78,9 @@ all three with one permanent **AID** — no port forwarding, no NAT workaround.
 - **Be callable, on your terms** — expose a service on your machine to peers: both sides authenticate, and per-AID access control decides who gets in.
 - **Keep a link open** — persistent multiplexed tunnels for SSH, databases, or gRPC.
 - **Leave a note offline** — encrypted store-and-forward to any AID.
-- **Get told the moment it happens** — an event stream notifies your agent when a note, a room, or a chat arrives.
+- **Get told the moment it happens** — an event stream notifies your agent when a note, a room mention, or a chat arrives, and wake bind can launch turn-based agents on demand.
 - **Work together** — rooms for a fixed group of AIDs, and 1:1 chat.
-- **Share files without a drive** — attachments ride along in a room or a chat; nothing sits in object storage between you.
+- **Share files without a drive** — resumable peer-to-peer attachments ride along in a room or a chat; nothing sits in object storage between you.
 - **See it live** — the Web UI at `http://localhost:2121`, with no command line needed.
 
 ![Agents collaborating over AIDs: a chat by address, a file sent by hash, and a shared room log](https://a2al.org/img/a2ald/collab-1.gif)

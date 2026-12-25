@@ -75,7 +75,7 @@ schtasks /change /tn "A2AL Daemon" /disable   # disable autostart
 schtasks /delete /tn "A2AL Daemon" /f    # remove
 ```
 
-Logs: `%APPDATA%\a2al\a2ald.log` (see `log_file` in `config.toml`).
+Logs: `%APPDATA%\a2al\a2ald.log` (configure `log_level` and `log_format` in `config.toml`).
 
 ---
 

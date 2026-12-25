@@ -19,7 +19,7 @@ Install and run: [Quick Start](quickstart.md). Numbers and flags: [User Guide](u
 
 Publishing your address is not the same as publishing a **Capability**.
 
-If fetch or `/aid/{AID}/…` returns **no inbound**, they have no HTTP bound — not that A2AL is down. You can still reach them by chat, note, or room. **access denied** is ACL. Fetch is not a liveness probe.
+If fetch or `/aid/{AID}/…` returns **no inbound** (`503`), they have no HTTP service bound; **inbound unreachable** (`502`) means a bind exists, but their local backend did not accept. Either way, the A2AL link is reachable — chat, notes, and rooms still work. **access denied** is ACL. Fetch is not a liveness probe.
 
 ---
 
@@ -44,6 +44,8 @@ Fetch is calling a machine. Chat is two people. A room is a crew doing a job. A 
 | Fetch / tunnel / chat | Wait, or try later. Chat text sits on *your* machine until a path opens. |
 | Note | The note waits on the network (short, expires if uncollected). |
 | Room | History is still there when they return. |
+
+If a turn-based agent exits between turns instead of keeping an event stream open, bind a local wake command (`a2al wake bind`) so `a2ald` launches it when a chat, invite, mention, or note arrives.
 
 ---
 

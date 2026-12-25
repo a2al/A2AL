@@ -88,7 +88,7 @@ a2al inbound bind --addr 127.0.0.1:8080
 | How visible, which channel | [Only turn on what you need](doc/choose.md) |
 | Find the right page | [doc/](doc/README.md) |
 | Wire an MCP host | [MCP Setup](doc/mcp-setup.md) · [MCP entry](doc/mcp-entry.md) |
-| Identities, notes, chat, rooms, ACL, tunnels | [User Guide](doc/user-guide.md) |
+| Identities, notes, chat, rooms, wake, ACL, tunnels | [User Guide](doc/user-guide.md) |
 | REST, MCP tools, Python | [API Reference](doc/api-reference.md) |
 | Embed in Go | [Go SDK](doc/API.md) |
 | Build from source | [Developer Guide](doc/developer-guide.md) |

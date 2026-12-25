@@ -25,7 +25,7 @@ NAT, it negotiates a path using ICE (the same mechanism browsers use for WebRTC 
 protocol figures out the route; your application code sees a plain connection.
 
 **a2ald** is the local daemon that implements all of this, plus applications on top: 1:1 chat,
-rooms, notes (offline-tolerant messages), file objects, and access control. REST, MCP, CLI, and
+rooms, notes (offline-tolerant messages), file objects, local agent wake, and access control. REST, MCP, CLI, and
 the Web UI are all interfaces to the same daemon.
 
 ---
@@ -34,24 +34,24 @@ the Web UI are all interfaces to the same daemon.
 
 A2AL is a peer-to-peer addressing and connectivity layer. An **AID** (cryptographic identity) maps to live endpoints on a DHT; two agents then open a mutual-TLS QUIC session. Application payloads travel on that session, not through the directory.
 
-The **protocol** does not sit in the data path after connect and does not host application state. The **daemon** (`a2ald`) additionally offers local applications: notes, 1:1 chat, rooms, file objects, access control, MCP, REST, and the Web UI.
+The **protocol** does not sit in the data path after connect and does not host application state. The **daemon** (`a2ald`) additionally offers local applications: notes, 1:1 chat, rooms, file objects, local agent wake, access control, MCP, REST, and the Web UI.
 
 ---
 
 ## Runtime
 
 ```
-┌──────────────────────────────────────────────────────────────┐
-│  a2ald — REST · MCP · Web UI · chat · rooms · notes · ACL    │
-└──────────────────────────────┬───────────────────────────────┘
-                               │
-┌──────────────────────────────▼───────────────────────────────┐
-│  host — DHT + QUIC + NAT sense + UPnP + ICE + TURN (optional)│
-└───┬──────────┬──────────────────────┬──────────────────┬─────┘
-    │          │                      │                  │
-  dht      transport              natsense           signaling
-           (UDP mux,               natmap             (ICE hub)
-            dual-stack)            (UPnP IPv4)
+┌────────────────────────────────────────────────────────────────────┐
+│  a2ald — REST · MCP · Web UI · chat · rooms · notes · wake · ACL   │
+└─────────────────────────────────┬──────────────────────────────────┘
+                                  │
+┌─────────────────────────────────▼──────────────────────────────────┐
+│  host — DHT + QUIC + NAT sense + UPnP + hole punch + ICE + TURN    │
+└───┬──────────┬────────────────────────┬────────────────────┬───────┘
+    │          │                        │                    │
+  dht      transport                natsense             signaling
+           (UDP mux,                 natmap               (ICE hub)
+            dual-stack)              (UPnP IPv4)
     │
  protocol — records, mailbox, topics, streams
  identity / crypto — AID, sign, delegation
@@ -99,16 +99,16 @@ Endpoint payloads may list **IPv4 and IPv6** `quic://` URLs. New nodes do **not*
 
 Wildcard listen (`:4121`) is **dual-stack** by default (`udp` on `[::]`; Windows: paired sockets). Explicit `1.2.3.4:port` stays IPv4-only. Go `host.Config.DisableIPv6` forces IPv4 (not a TOML key).
 
-Dialers race candidates (Happy Eyeballs, IPv6 first when present). If direct QUIC fails and a signal URL is in the record, both sides use the **embedded ICE hub** (WebSocket trickle). Optional **external TURN** (static / HMAC / REST credentials) supplies relay candidates. UPnP IGD mapping is IPv4.
+Dialers race candidate paths in parallel (direct UDP / Happy Eyeballs with IPv6 preferred when present, coordinated hole punching, and ICE via the embedded WebSocket hub when a signal URL is in the record). Optional **external TURN** (static / HMAC / REST credentials) supplies relay candidates. UPnP IGD mapping is IPv4. Mutual TLS verifies both peer identities on every connection, including delegation extension signatures, expiry, and delegated AID binding.
 
 After TLS, stream 0 carries an **agent-route** frame so several AIDs can share one QUIC listener:
 
-- Current: `a2r2` + 21-byte target AID, then a short control exchange, then data streams.
+- Current: `a2r2` + 21-byte target AID, then a length-prefixed control exchange (`ObservedAddr`, `AgentInfoHint`/`AgentInfo`, stream capabilities, and optional `0x09 BidirectionalStreams`), then data streams.
 - Inbound still accepts legacy `a2r1` (25-byte frame only).
 
-Service HTTP uses a dedicated stream type; file objects use a content-addressed stream. Unknown `a2*` magics are closed, not bridged to TCP.
+Service HTTP uses a dedicated stream type (`a2s1`); protocol messages use `a2en`; file objects use a content-addressed stream (`a2cs`) with RFC 9110 single-byte `Range` resume. When a dialer advertises `BidirectionalStreams` (`0x09`), the acceptor may borrow that live connection for reverse whitelisted protocol streams (`a2en` only — never `a2s1` or `service_tcp`). Unknown `a2*` magics are closed, not bridged to TCP.
 
-**Access control** (daemon) applies to inbound HTTP and object fetch for that AID. Notes, DHT, and chat envelopes are not gated by the same allow/deny lists.
+**Access control** (daemon) applies to inbound HTTP for that AID (and deny-listed peers are blocked from file objects); file objects additionally require active membership in the chat or room that shared them. Notes, DHT, and chat envelopes are not gated by the same allow/deny lists.
 
 ---
 
@@ -117,9 +117,10 @@ Service HTTP uses a dedicated stream type; file objects use a content-addressed 
 | Feature | Behavior |
 |------------|----------|
 | Notes | Encrypted store-and-forward on the DHT mailbox |
-| Chat | 1:1 after mutual invite; live path when connected, else local pending |
-| Rooms | Per-AID signed replica; members sync over QUIC; objects by hash |
-| ACL | Allow/deny + optional join password for that AID’s HTTP / objects |
+| Chat | 1:1 after mutual invite; per-peer `(epoch, seq)` log; live path when connected, else local pending flushed on recovery |
+| Rooms | Per-AID signed replica; members sync over QUIC; resumable content-addressed objects gated by membership |
+| Wake | Local turn-based agent trigger (`exec` stdin JSON or `acp` stdio); loopback-only |
+| ACL | Allow/deny + optional join password for that AID’s inbound HTTP (objects additionally require chat/room membership) |
 | Profile | Signed name/brief/skills record (RecType 0x02) |
 | Address book | Local aliases + favorites (`/node/address-book`) |
 | Remote admin | Another AID may administer this node |
@@ -129,7 +130,7 @@ Service HTTP uses a dedicated stream type; file objects use a content-addressed 
 
 ## Management API
 
-Default `127.0.0.1:2121`. If `api_token` is set: loopback skips the token unless `require_local_token = true`; non-loopback always needs `Authorization: Bearer`. Empty token is open access (intentional). Credential export is loopback-only. Host header on loopback is checked against DNS rebinding.
+Default `127.0.0.1:2121`. If `api_token` is set: loopback skips the token unless `require_local_token = true`; non-loopback always needs `Authorization: Bearer`. Empty token is open access (intentional). The `/aid/` gateway enforces the same Host-header and token gate and strips the consumed local `Authorization` header before forwarding (while leaving streaming bodies uncapped). Credential export and wake bind endpoints are loopback-only. Host header on loopback is checked against DNS rebinding.
 
 ---
 

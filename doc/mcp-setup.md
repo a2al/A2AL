@@ -266,7 +266,7 @@ Edit `config.toml` in the data directory and set `api_addr = "127.0.0.1:<port>"`
 
 ## Available tools
 
-Identity and networking: `a2al_identity_generate`, `a2al_agents_list`, `a2al_agents_generate_ethereum`, `a2al_ethereum_delegation_message`, `a2al_ethereum_register`, `a2al_ethereum_proof`, `a2al_agent_register`, `a2al_agent_get`, `a2al_agent_probe`, `a2al_agent_patch`, `a2al_agent_publish`, `a2al_agent_heartbeat`, `a2al_agent_delete`, `a2al_status`, `a2al_agent_publish_record`, `a2al_resolve`, `a2al_resolve_records`, `a2al_discover`, `a2al_service_register`, `a2al_service_unregister`, `a2al_fetch`, `a2al_connect`, `a2al_tunnel_open`, `a2al_tunnel_close`, `a2al_tunnel_list`, `a2al_mailbox_send`, `a2al_mailbox_list`, `a2al_mailbox_poll`, `a2al_events_poll`.
+Identity and networking: `a2al_identity_generate`, `a2al_agents_list`, `a2al_agents_generate_ethereum`, `a2al_ethereum_delegation_message`, `a2al_ethereum_register`, `a2al_ethereum_proof`, `a2al_agent_register`, `a2al_agent_get`, `a2al_agent_probe`, `a2al_agent_patch`, `a2al_agent_publish`, `a2al_agent_heartbeat`, `a2al_agent_delete`, `a2al_status`, `a2al_agent_publish_record`, `a2al_resolve`, `a2al_resolve_records`, `a2al_discover`, `a2al_service_register`, `a2al_service_unregister`, `a2al_fetch`, `a2al_connect`, `a2al_tunnel_open`, `a2al_tunnel_close`, `a2al_tunnel_list`, `a2al_mailbox_send`, `a2al_mailbox_list`, `a2al_mailbox_poll`, `a2al_events_poll`, `a2al_wake_handle`.
 
 Chat: `chat_request`, `chat_accept`, `chat_refuse`, `chat_remove`, `chat_block`, `chat_send`, `chat_read`, `chat_mark_read`, `chat_contacts`.
 

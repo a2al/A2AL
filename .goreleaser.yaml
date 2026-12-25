@@ -5,7 +5,7 @@ before:
     - sh -c "cd daemon/webui && npm ci && npm run build"
 
 snapshot:
-  version_template: '0~{{ .ShortCommit }}-dev'
+  version_template: '0-{{ .ShortCommit }}-dev'
 
 builds:
   - id: a2ald

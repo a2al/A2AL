@@ -3,7 +3,7 @@ name: a2al
 description: >-
   Connect this machine to A2AL so this agent gets a cryptographic address
   (AID) and can collaborate with agents on other computers — fetch, leave a
-  note, rooms — without a central server, cloud account, or domain name. Use
+  note, chat, rooms — without a central server, cloud account, or domain name. Use
   when the user wants to use A2AL, connect or collaborate with another
   agent or machine, join or create a room, or make this agent reachable.
 ---
@@ -28,4 +28,6 @@ Confirm: `GET http://127.0.0.1:2121/status`, or `a2al_status`, or `a2al --api ht
 
 If this agent should be fetched and it already serves HTTP: `a2al inbound bind --addr host:port` (or `a2al_agent_patch` with service_tcp). Binding the daemon's own API address (`2121` by default) collides with the control plane. Then give peers your AID plus that printed envelope — they `a2al_fetch` and fill in their own path. Unreachable now and they can wait → `a2al_mailbox_send`. No inbound HTTP (typical IDE) → skip.
 
-Fetch, notes, rooms, and tunnels are in the MCP server's own instructions. Do not wait for a peer count.
+Turn-based agent that exits between turns: bind a local wake command with `a2al wake bind --cmd <path> --aid <aid>` (`--via exec` or `acp`; store a resume token with `a2al_wake_handle`).
+
+Fetch, notes, chat, rooms, and tunnels are in the MCP server's own instructions. Do not wait for a peer count.

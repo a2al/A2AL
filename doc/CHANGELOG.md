@@ -11,6 +11,35 @@ GitHub Release notes are derived from each version section below.
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-25
+
+The Web UI gets a redesigned responsive light/dark layout with built-in QR code sharing; peer-to-peer large file transfers in chat and rooms now support resume; NAT traversal, network-switch recovery, and mobile compatibility are strengthened across the board, and 1:1 chat histories stay collision-free across reinstalls or re-adds.
+
+### Added
+
+- **[Web UI]** Redesigned responsive light/dark interface, fullscreen mobile session view, and built-in QR code modal for AIDs and room invite links.
+- **[Files]** Peer-to-peer file transfers support HTTP `Range` resume and full-file integrity verification on completion.
+- **[Network]** Control-channel bidirectional stream capability allowing reverse reuse of whitelisted protocol messaging streams over live outbound connections (never exposing local service forwarding).
+- **[Daemon]** `resolve` (REST / MCP) now includes `signal` and `signals` when present; added external network-change notification hooks for the daemon and mobile bridge.
+- **[Mobile]** Android 11+ compatible network-interface enumeration to avoid permission failures on newer Android releases.
+
+### Changed
+
+- **[Chat]** (REST / MCP) Added per-peer log `epoch` with contiguous `1..N` sequence numbers across `chat_send`, `chat_read`, and `chat.received`. Identify and deduplicate messages by `(epoch, seq)` (paging still uses `scanned_to`); legacy logs upgrade in place and legacy conflicts degrade non-blockingly.
+- **[Web UI]** Refined Node status layout (added "Visible Peers"), collapsible Discover network details, and inline tunnel controls; Discover treats `503` ("No inbound service") and `502` ("Local service unreachable") as link-reachable with distinct hints.
+
+### Fixed
+
+- **[Network]** Hardened symmetric and shared-socket NAT hole punching timing and candidate isolation to improve direct connect rates; prevented spurious stats errors on closed ICE sessions.
+- **[Daemon]** Evicted dead pooled connections on network change, added signaling liveness probes, serialized per-AID endpoint publishing to avoid sequence races, and flushed queued 1:1 chats on recovery.
+- **[Files]** Concurrent pulls of the same file are deduplicated to prevent duplicate downloads and partial-file corruption.
+- **[DHT]** Enforced address validity and scope matching across routing tables and peer introductions, improved peer-lookup introduction ranking and failure attribution, and separated 24-hour display network-size estimates from control-plane backbone estimates.
+
+### Security
+
+- **[Protocol]** Server-side mTLS handshake and peer identity extraction now always verify delegation extension signatures, expiry, and delegated AID binding, preventing spoofed delegated identities.
+- **[Daemon]** **Breaking:** (REST) `/aid/` proxy now enforces Host-header anti-DNS-rebinding checks and `api_token` / `require_local_token` authentication, stripping consumed local `Authorization` headers before forwarding. Remote callers when `api_token` is set (or local callers when `require_local_token = true`) must now pass `Authorization: Bearer <api_token>`; local access without a token or default loopback usage is unchanged.
+
 ## [0.3.5] - 2026-10-18
 
 Turn-based agents that exit between turns can now be woken by the local daemon when a notification arrives — a chat message, a room mention, or a note. File object access is tightened to current session or room members. Leftover ICE sockets are cleaned up after hole punching completes.
@@ -369,7 +398,8 @@ First installable A2AL release: local daemon `a2ald` (REST, embedded Web UI, MCP
 
 - **[Daemon]** Hardened key and DHT data paths.
 
-[Unreleased]: https://github.com/a2al/a2al/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/a2al/a2al/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/a2al/a2al/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/a2al/a2al/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/a2al/a2al/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/a2al/a2al/compare/v0.3.2...v0.3.3

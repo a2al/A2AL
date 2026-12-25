@@ -46,17 +46,22 @@ local module root. Run them with `go run .` inside each sub-directory.
 |-----------|----------|
 | `cmd/a2ald/` | Daemon entry point, service install, MCP add |
 | `cmd/a2al/` | CLI entry point and subcommands (`commands_*.go`) |
-| `daemon/` | REST routes, MCP server, tunnel, fetch, ACL, group, chat, CAS |
-| `dht/` | Kademlia DHT node — STORE / FIND_VALUE / routing table |
+| `daemon/` | REST routes, MCP server, Web UI (`webui/`), tunnel, fetch, ACL, group, chat, CAS, wake |
+| `config/` | Daemon TOML configuration, defaults, validation, env overrides |
+| `dht/` | Kademlia DHT node — STORE / FIND_VALUE / lookup and replication |
+| `routing/` | Kademlia routing table, buckets, XOR distance, peer scoring |
 | `host/` | Public embedding surface: publishes, resolves, connects, accepts |
 | `protocol/` | On-wire CBOR types, signed records, mailbox, topic |
 | `identity/` | Delegation proofs, Ethereum / Paralism helpers |
 | `crypto/` | KeyStore, Ed25519, AES-GCM, address derivation |
-| `chat/` | 1:1 chat store and delivery |
+| `chat/` | 1:1 chat store and wire codec |
 | `group/` | Room store, append, sync, CAS objects |
-| `natsense/` | NAT type sensing, UPnP IGD |
+| `natsense/` | NAT type sensing and reflected-address consensus |
+| `natmap/` | UPnP IGD port mapping (IPv4) |
 | `signaling/` | ICE WebSocket signal hub (embedded in a2ald) |
 | `transport/` | UDP mux, dual-stack binding |
+| `mobile/` | Android / iOS `gomobile` bridge (`Start`, `Stop`, `NotifyNetworkChanged`) |
+| `internal/netif/` | Cross-platform network interface enumeration (including Android 11+ compatibility) |
 | `examples/` | Standalone demos, each with their own `go.mod` |
 
 The daemon imports `host` but the reverse is not true. Code that only needs
@@ -107,8 +112,8 @@ Key design constraints that affect where to put new code:
 - **Host ≠ daemon**: `host` is the public embed API; `daemon` is a2ald application layer.
   Put network-layer logic in `host`; put management / REST / MCP in `daemon`.
 - **Protocol layer boundary**: only add something to `protocol/` if nodes that do not
-  implement it would behave in a way that cannot be reconciled. See
-  `協議層與應用層分工准則.md` (internal) for the three-question test.
+  implement it would hit irreconcilable interoperability conflicts; evaluate what state
+  storage nodes must maintain and whether applications might reasonably opt out later.
 - **No application coupling in `host`**: chat, rooms, ACL, MCP are `daemon` concerns.
   `host` does not know about them.
 

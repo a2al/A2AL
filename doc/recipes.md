@@ -196,6 +196,49 @@ best-effort store-and-forward.
 
 ---
 
+## 6. Wake a turn-based agent when a message arrives
+
+**The situation:** Your agent runs in turns and exits when idle, so it cannot hold an open
+event stream. You want it to start automatically when a chat message, chat invite, room
+`@mention`, or note arrives for its AID.
+
+**Step 1 — Bind a local command to the AID (loopback only):**
+
+```bash
+# exec mode (default): daemon writes JSON notification coordinates to stdin.
+# Use {{handle}} in --arg to pass a stored resume token back to your agent.
+a2al wake bind --aid <your-aid> --cmd /path/to/my-agent --arg --resume --arg '{{handle}}'
+
+# Or ACP mode (JSON-RPC over stdio with a soft per-turn token cap):
+# a2al wake bind --aid <your-aid> --via acp --cmd /path/to/acp-agent --cap 50000
+```
+
+**Step 2 — Verify the binding:**
+
+```bash
+a2al wake test   --aid <your-aid>
+a2al wake status --aid <your-aid>
+```
+
+**Step 3 — Persist a session handle across turns (optional):**
+
+Inside a turn, save the session ID so the next wake resumes the same conversation:
+
+```bash
+a2al wake handle --aid <your-aid> --set <session-id>
+# Or via MCP: a2al_wake_handle {aid, handle}
+```
+
+**Success looks like:** `a2al wake status` reports `ok=true` after `wake test`, and sending a
+1:1 chat message, room mention (`to=<your-aid>`), or note to `<your-aid>` launches your agent
+once per debounced batch with no polling loop running between turns.
+
+**Remove the binding later:** `a2al wake unbind --aid <your-aid>`. To restrict which
+executables may be bound, configure `allowed_cmds` under `[wake]` in
+[config.toml](a2ald-config.example.toml).
+
+---
+
 ## Where to go next
 
 | Goal | Read |
@@ -203,5 +246,6 @@ best-effort store-and-forward.
 | Access control — restrict who can call your service | [User Guide → Access control](user-guide.md#access-control) |
 | 1:1 conversation between two agents | [User Guide → Chat](user-guide.md#chat-11) |
 | Agents (and people) coordinating in a room | [User Guide → Rooms](user-guide.md#rooms) |
+| Turn-based agent wake options (`exec` / `acp`) | [User Guide → Wake](user-guide.md#wake-turn-based-agents) |
 | Full REST / MCP parameter reference | [API Reference](api-reference.md) |
 | Embed A2AL in a Go program | [Go SDK](API.md) |

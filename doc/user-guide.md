@@ -28,6 +28,7 @@ Empty config joins the public Tangled Network. Non-empty `bootstrap` is *your* n
 | Stay off the public directory | Tailscale / homemade VPN | `--bootstrap` your seeds |
 | The box moved | Edit every client URL | Same AID; it republishes |
 | 1:1 messages between two AIDs | IM product, or mailbox-as-chat | **Chat** (invite first, then send) |
+| A turn-based agent exits between turns | Polling loop or always-on webhook server | **`a2al wake bind`** — daemon spawns it on incoming work |
 
 Skip rooms for 1:1 fetch. Skip inbound bind if this process has nothing to serve. How visible, which channel: [Only turn on what you need](choose.md).
 
@@ -138,7 +139,7 @@ Published records expire (default TTL 1 hour) while `a2ald` is stopped. The AID 
 
 **Discover** — resolve a known AID, or search by service name (`lang.translate`, …). Names: [Service categories](service-categories.md).
 
-**Connect** — direct QUIC, mutual identity check. Paths race: reflection, UPnP, ICE. IPv6 is on by default (wildcard bind).
+**Connect** — direct QUIC, mutual identity check. Paths race: direct UDP, UPnP, hole punching, and ICE. IPv6 is on by default (wildcard bind). When the network changes or a device wakes from sleep, `a2ald` drops stale connections, republishes endpoints, and flushes queued 1:1 messages.
 
 | Action | Use |
 |--------|-----|
@@ -192,9 +193,9 @@ a2al chat mark-read --aid <you> --peer <them> [--after-seq N]   # maps to scanne
 a2al chat contacts  --aid <you>
 ```
 
-Web UI: identity → **Chat**. Roster: friends / waiting / requests.
+Web UI: identity → **Session** → **Chat**. Roster: Friends / Waiting / Requests.
 
-`chat_send` to someone not listed returns `not_friends`. Calling `chat_request` again (including when already friends) resends the invite so a stale roster can catch up. Offline send stays `status=local` until a live path exists — queued here, not an error, do not resend; not a delivery receipt. `chat_read` does not mark read. Omit `--after-seq` for the newest page; `--after-seq 0` starts at the oldest. Page newer with `--after-seq <scanned_to>`. `has_older` means history left of the window: raise `--limit` only when `--after-seq` is omitted, or `--after-seq 0`. Page with `scanned_to` (log index), not the per-direction `seq` on an entry.
+`chat_send` to someone not listed returns `not_friends`. Calling `chat_request` again (including when already friends) resends the invite so a stale roster can catch up. Offline send stays `status=local` until a live path exists — queued on your machine and flushed automatically once a path opens (not an error, do not resend, not a delivery receipt). `chat_read` does not mark read. Omit `--after-seq` for the newest page; `--after-seq 0` starts at the oldest. Page newer with `--after-seq <scanned_to>`. `has_older` means history left of the window: raise `--limit` only when `--after-seq` is omitted, or `--after-seq 0`. Identify messages by `(epoch, seq)` (so reinstalling or re-adding a contact does not collide with earlier logs), and page with `scanned_to` (log index), not the per-direction `seq`.
 
 Invite greeting: **80 characters**. At most **32** unanswered inbound invites; they drop after **72 hours**. While both sides are reachable, type up to about **16 KiB**; longer content is a **file** (no size cap). If they may be offline for hours, send a **note** instead of relying on chat.
 
@@ -230,11 +231,11 @@ a2al group sync      --aid <you> --group-id <id> --peer <their-aid>   # diagnost
 
 Join after the invite **note** (`a2al_mailbox_list` / `pending.mailbox`; `a2al_mailbox_poll` to take). `group_list` shows rooms you have already joined — empty does not mean nobody invited you. Pass `inviter_aid` from the note sender when joining.
 
-Web UI **Room** tab can create a room, join from a mailbox invite or pasted `a2al://` link, and invite members. Send still uses the composer (or CLI / MCP).
+Web UI: identity → **Session** → **Group** to create a room, join from a mailbox invite or pasted `a2al://` link, share the link or QR code, invite members, quote or `@mention`, and leave a room.
 
 Type about **2 KiB** as a message. Longer text, a document, an image, or anything else: attach a **file** (`--file`; any type, no size cap).
 
-`group object get` returns the local path immediately when the bytes are already on this machine; otherwise the daemon fetches them automatically — `--hint` and `-o` are optional. `--force` skips the local cache.
+`group object get` returns the local path immediately when the bytes are already on this machine; otherwise the daemon fetches them automatically — `--hint` and `-o` are optional. Interrupted downloads keep partial progress, resume automatically on retry, and verify full-file integrity on completion; concurrent pulls of the same object are deduplicated. Shared files are served only to current chat peers or active room members. `--force` skips the local cache.
 
 `group_read` `after_seq` is not remembered — omit it and you get the **oldest** entries; page with `scanned_to_seq`. Reading does not mark read. `group_sync` is diagnostics; the daemon keeps members in sync on its own.
 
@@ -242,12 +243,9 @@ Type about **2 KiB** as a message. Longer text, a document, an image, or anythin
 
 ## Access control
 
-Use ACL when you want to restrict who can call your published HTTP services or download
-your file objects. Leave the default (`public`) if you want open access. ACL does not
-affect whether others can discover your AID or leave you notes — it gates data-plane
-access only.
+Use ACL when you want to restrict who can call your published HTTP services. Leave the default (`public`) if you want open access. ACL does not affect whether others can discover your AID or leave you notes — it gates inbound service access only.
 
-ACL applies to **fetch / inbound HTTP / file objects** for that AID. It does not apply to DHT, notes, or chat envelopes.
+ACL applies to **fetch / inbound HTTP** for that AID (and deny-listed peers are also blocked from file objects). File objects additionally require active membership in the chat or room that shared them — setting an identity to `public` or allow-listing an AID does not release files to non-members. ACL does not apply to DHT, notes, or chat envelopes.
 
 ```bash
 a2al agents acl-default <aid> deny
@@ -255,7 +253,7 @@ a2al agents acl-allow <aid> <visitor-aid>
 a2al agents acl-deny  <aid> <visitor-aid>
 ```
 
-UI: identity → **Access Control**. Default `public` or `deny`; allow/deny lists; optional **join password** (`a2al agents acl-allow <aid> --secret <password>`). Callers pass it as `access_token` on fetch / connect / tunnel. The `/aid/` URL does not.
+UI: identity → **Access Control**. Default `public` or `deny`; allow/deny lists; optional **join password** (`a2al agents acl-allow <aid> --secret <password>`). Callers pass it as `access_token` on fetch / connect / tunnel. The `/aid/` URL uses the node identity and does not accept `access_token`; when local `api_token` auth applies (non-loopback, or loopback with `require_local_token = true`), `/aid/` expects `Authorization: Bearer <api_token>` like the management API and strips it before forwarding.
 
 Chat friends are a separate roster. Do not put friends in ACL unless they should also fetch HTTP.
 
@@ -272,15 +270,39 @@ If `truncated` is true, reset `after_seq` to 0.
 
 ---
 
+## Wake (turn-based agents)
+
+Use wake bind when an agent exits between turns instead of keeping an event stream open. The local daemon watches for incoming notifications on that AID and launches your command with the pending coordinates.
+
+```bash
+a2al wake bind --cmd <path> [--via exec|acp] [--arg <arg>]… [--cwd <dir>] [--aid <you>]
+a2al wake status [--aid <you>]
+a2al wake test   [--aid <you>]
+a2al wake handle [--set <handle>|--clear] [--aid <you>]
+a2al wake unbind [--aid <you>]
+```
+
+- **Triggers:** `chat.received`, `chat.invites`, `group.mentioned`, and `mailbox.received` — debounced and batched per AID, with no spawn when nothing new arrived.
+- **`exec` mode (default):** runs the command and passes JSON coordinates on stdin. Any `--arg` equal to `{{handle}}` is replaced with the stored resume handle.
+- **`acp` mode:** speaks ACP JSON-RPC over stdio (`session/new` or `session/load`, then `session/prompt`) with a soft per-turn token budget (`--cap`, defaulting to `wake.acp_cap` = `50000` in `config.toml`; overflow sends `session/cancel` without killing the process).
+- **Resume handle:** store or update an opaque session token with `a2al wake handle --set <handle>` or MCP `a2al_wake_handle`.
+- **Local only:** wake bindings can only be configured or tested from loopback (CLI or REST, not the Web UI). Optional command allow-listing lives under `[wake]` in [config.toml](a2ald-config.example.toml).
+
+Full REST and MCP fields: [API Reference — Wake bind](api-reference.md#wake-bind).
+
+---
+
 ## Web UI (`http://localhost:2121`)
+
+Responsive light/dark interface (toggle theme from the top bar) with a fullscreen mobile session view and built-in **QR Code** modals for sharing AIDs and room invite links across devices.
 
 | Tab | What it does |
 |-----|----------------|
-| **Agents** | Add / recover / import identity; Ethereum; publish services; edit profile; ACL; export; Room/Chat bubble |
-| **Discover** | Resolve AID, search, favorites; fetch, connect, tunnel, note; access token field |
-| **Node** | NAT/peers, `auto_publish`, config, API token, **remote admin** |
+| **Agents** | Add / recover / import identity; Ethereum; publish capabilities; edit profile; ACL; export; QR code; **Session** (Chat & Group) |
+| **Discover** | Resolve AID, search capabilities, favorites; collapsible network info; connectivity test (distinguishing `503` no inbound service and `502` local service unreachable as link-reachable); fetch, inline tunnel controls, note; join password field |
+| **Node** | NAT, **Visible Peers** (24h display estimate), `auto_publish`, config, API token, **remote admin** |
 
-Address book (aliases + favorites) syncs via `GET`/`PUT /node/address-book`. No UI for `a2al update` or `inbound bind`.
+Address book (aliases + favorites) syncs via `GET`/`PUT /node/address-book`. `a2al update`, `inbound bind`, and `wake bind` are managed via CLI / REST rather than the Web UI.
 
 ---
 
@@ -328,12 +350,13 @@ Global: `--api`, `--token`, `--json`, `--quiet`. Env: `A2AL_API`, `A2AL_TOKEN`.
 | `connect` / `tunnel` | `tunnel open\|close\|reset\|status`; `--local-aid` `--access-token` `--local-port` `--idle-timeout` |
 | `note` | `send` (`--msg-type`) / `list` / `poll` |
 | `chat` / `group` | 1:1 / rooms (`a2al group help`) |
+| `wake` | `bind` / `status` / `test` / `handle` / `unbind` (turn-based agent wake) |
 | `agents` | `new` `new-eth` `get` `update` `del` `publish` `heartbeat` `export` `import` `topic add\|del` `acl*` |
 | `config` | `get [key]` · `set <key> <value>` |
 | `admin` | `on` `off` `password` `allow` `deny` `del` |
 | `update` | `--check` or apply |
 
-Full flag tables: [API Reference](api-reference.md#cli). `a2al group help` / `a2al note help`.
+Unknown flags fail with an error. Full flag tables: [API Reference](api-reference.md#cli). `a2al group help` / `a2al note help`.
 
 ---
 
@@ -426,4 +449,5 @@ Linux: [Deploy on Linux](../deploy/linux/README.md) — package or a systemd uni
 | **Access token** | Join password for ACL-gated fetch/connect. |
 | **Profile** | Signed name/brief/skills record for an AID. |
 | **Doctor** | Local observations; not a work gate. |
+| **Wake bind** | Local command `a2ald` spawns to wake a turn-based agent on incoming notifications. |
 | **TURN** | Optional external ICE relay. |

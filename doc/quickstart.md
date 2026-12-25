@@ -57,14 +57,14 @@ If `resolve` returns an endpoint, that AID is reachable. That is all you need be
 
 ## Web UI
 
-Tabs: **Agents**, **Discover**, **Node**.
+Tabs: **Agents**, **Discover**, **Node** (switch light/dark theme from the top bar).
 
 1. **Agents → Add Identity.** Creates an Ed25519 AID (optional: recover from a master key, or **Ethereum Identity**). Save the master key — the daemon does not keep it.
-2. Give someone the **AID**. They look it up under **Discover**, or you paste theirs there.
-3. From Discover: **fetch** HTTP, open a **tunnel**, or leave a **note** if they are offline.
-4. On an identity, **Room** / **Chat** open the collaboration bubble. you can chat, create rooms, share files, and collaborate.
+2. Share your **AID** (copy it, or click the **QR Code** icon to scan from another device). Others look it up under **Discover**, or you paste theirs there.
+3. From **Discover**: run a connectivity test, **fetch** HTTP, open a **tunnel**, or leave a **note** if they are offline.
+4. On an identity, click **Session** to open **Chat** and **Group** — message 1:1, create or join rooms (by invite, `a2al://` link, or QR code), and share files.
 
-**Access Control** on an identity gates who may fetch that identity’s HTTP / file objects — not notes or discovery.
+**Access Control** on an identity gates who may fetch that identity’s HTTP services — not notes or discovery. Shared files are served only to current chat peers or active room members.
 
 ---
 

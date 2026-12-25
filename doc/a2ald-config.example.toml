@@ -91,3 +91,11 @@ learned_path_first = true
 
 [update]
 auto = true
+
+# ---- Agent wake (local only; not exposed on PATCH /config) ----
+
+# [wake]
+# Optional executable allow-list for `a2al wake bind`. Empty = unrestricted.
+# allowed_cmds = ["/usr/local/bin/my-agent"]
+# Default per-turn soft token budget for `--via acp` when a binding omits `--cap`.
+# acp_cap = 50000
