@@ -36,6 +36,7 @@ import (
 	"github.com/a2al/a2al/crypto"
 	"github.com/a2al/a2al/dht"
 	"github.com/a2al/a2al/identity"
+	"github.com/a2al/a2al/internal/netif"
 	"github.com/a2al/a2al/natmap"
 	"github.com/a2al/a2al/natsense"
 	"github.com/a2al/a2al/protocol"
@@ -175,6 +176,13 @@ type AgentConn struct {
 	IsRelayed bool
 }
 
+// stunDNSEntry caches resolved IPv4 A records for an auxiliary STUN hostname
+// so punch handshakes do not pay repeated DNS lookup latency.
+type stunDNSEntry struct {
+	ips []net.IP
+	exp time.Time
+}
+
 // agentEntry is a registered agent in the SNI router.
 type agentEntry struct {
 	addr           a2al.Address
@@ -215,11 +223,11 @@ type Host struct {
 	// src is the QUIC remote address (for holder-side logging / rate limits).
 	// Nil means allow (tests / hosts without a registry).
 	decideAccess func(local, remote a2al.Address, secret string, src net.Addr) bool
-	svcMu       sync.Mutex
-	svcStream   map[quic.Connection]struct{}
-	envStream   map[quic.Connection]struct{}
-	bidiStream  map[quic.Connection]struct{}
-	bidiEnabled bool
+	svcMu        sync.Mutex
+	svcStream    map[quic.Connection]struct{}
+	envStream    map[quic.Connection]struct{}
+	bidiStream   map[quic.Connection]struct{}
+	bidiEnabled  bool
 
 	// peerPubkeys caches the Ed25519 identity public key for each peer AID
 	// observed via verified incoming mailbox records.  A given AID always maps
@@ -227,10 +235,13 @@ type Host struct {
 	// Used by SendMailboxForAgent to skip a DHT endpoint lookup when possible.
 	peerPubkeys sync.Map // a2al.Address → ed25519.PublicKey
 
-	// punchExpect routes incoming QUIC connections to waiting punchDial goroutines.
-	// Key: a2al.Address (expected remote peer), Value: chan quic.Connection.
-	// Accept() delivers matching connections here instead of returning them to callers.
-	punchExpect sync.Map // a2al.Address → chan quic.Connection
+	// punchExpectMu guards punchExpect, which demultiplexes incoming QUIC
+	// connections on the shared listener to active local punchDial sessions for a
+	// given remote peer AID. Multiple concurrent local sessions (e.g. parallel
+	// hub attempts, ConnectUserFor impression redial, or simultaneous open) may
+	// subscribe for the same remote without LoadOrStore collision.
+	punchExpectMu sync.Mutex
+	punchExpect   map[a2al.Address][]chan quic.Connection
 
 	upnpMu             sync.Mutex
 	upnpURL            string
@@ -242,9 +253,17 @@ type Host struct {
 	upnpFailRetryAfter time.Time
 	upnpFailStreak     int // consecutive Map/discover failures; drives exponential backoff
 
-	extipMu   sync.Mutex
-	extipSnap string    // "ip:port" (STUN) or "ip" (HTTP); empty = not yet resolved
-	extipExp  time.Time // cache expiry
+	// ephemeralV4Listen overrides net.ListenPacket("udp4", ":0") for connectRace's
+	// isolated direct-QUIC v4 transport in tests. Nil uses net.ListenPacket.
+	ephemeralV4Listen func() (net.PacketConn, error)
+
+	extipMu          sync.Mutex
+	extipSnap        string                  // "ip:port" (STUN) or "ip" (HTTP); empty = not yet resolved
+	extipAt          time.Time               // measurement timestamp for extipSnap
+	extipExp         time.Time               // cache expiry
+	lastPortBurnAt   time.Time               // last local punch-fire / ICE-gather burst (invalidates older reflex reuse)
+	punchUsedTargets map[string]time.Time    // "a.b.c.d:port" -> last punch STUN sample time (local to punch sampler)
+	stunDNSCache     map[string]stunDNSEntry // host -> cached IPv4 A records for auxiliary STUN
 
 	extip6Mu   sync.Mutex
 	extip6Snap string    // IPv6 STUN result "ip:port"; empty = not resolved or unavailable
@@ -396,17 +415,17 @@ func New(cfg Config) (*Host, error) {
 	}
 
 	h := &Host{
-		cfg:       cfg,
-		log:       hlog,
-		addr:      myAddr,
-		priv:      priv,
-		mux:       mux,
-		node:      node,
-		sense:     sense,
-		quicTr:    qt,
-		hasV4:     outboundIPv4() != nil,
-		hasV6:     !cfg.DisableIPv6 && outboundIPv6() != nil,
-		punchPool: punchPool,
+		cfg:        cfg,
+		log:        hlog,
+		addr:       myAddr,
+		priv:       priv,
+		mux:        mux,
+		node:       node,
+		sense:      sense,
+		quicTr:     qt,
+		hasV4:      outboundIPv4() != nil,
+		hasV6:      !cfg.DisableIPv6 && outboundIPv6() != nil,
+		punchPool:  punchPool,
 		svcStream:  make(map[quic.Connection]struct{}),
 		envStream:  make(map[quic.Connection]struct{}),
 		bidiStream: make(map[quic.Connection]struct{}),
@@ -518,6 +537,22 @@ func (h *Host) DHTLocalAddr() *net.UDPAddr {
 
 func (h *Host) QUICLocalAddr() *net.UDPAddr {
 	return h.quicTr.Conn.LocalAddr().(*net.UDPAddr)
+}
+
+// isMainQUICConn reports whether qc rides on this Host's main QUIC socket
+// (direct QUIC or DCUtR punch via h.quicTr) rather than a separate ephemeral
+// UDP socket (e.g. pion/ice). Used to keep ephemeral ICE socket observations
+// out of the main socket's natsense tracker.
+func (h *Host) isMainQUICConn(qc quic.Connection) bool {
+	if qc == nil {
+		return false
+	}
+	mainAddr := h.QUICLocalAddr()
+	if mainAddr == nil || mainAddr.Port == 0 {
+		return false
+	}
+	la, ok := qc.LocalAddr().(*net.UDPAddr)
+	return ok && la != nil && la.Port == mainAddr.Port
 }
 
 func (h *Host) LocalUDPAddr() *net.UDPAddr { return h.DHTLocalAddr() }
@@ -722,7 +757,11 @@ func (h *Host) runNATProbeV6(ctx context.Context) {
 func (h *Host) InvalidateNetworkCaches() {
 	h.extipMu.Lock()
 	h.extipSnap = ""
+	h.extipAt = time.Time{}
 	h.extipExp = time.Time{}
+	h.lastPortBurnAt = time.Time{}
+	h.punchUsedTargets = nil
+	h.stunDNSCache = nil
 	h.extipMu.Unlock()
 	h.extip6Mu.Lock()
 	h.extip6Snap = ""
@@ -1190,9 +1229,11 @@ func (h *Host) ensureExternalIP(ctx context.Context) string {
 	}
 
 	if snap != "" {
+		now := time.Now()
 		h.extipMu.Lock()
 		h.extipSnap = snap
-		h.extipExp = time.Now().Add(extipCacheTTL)
+		h.extipAt = now
+		h.extipExp = now.Add(extipCacheTTL)
 		h.extipMu.Unlock()
 	}
 	return snap
@@ -1540,7 +1581,7 @@ func (h *Host) doDialerControlStream(ctx context.Context, conn quic.Connection, 
 	// Apply whatever DHT data was received regardless of err — best-effort.
 	// readAcceptorMsgs returns partial results even on error, and discarding
 	// them would regress the ObservedAddr / topic-record exchange semantics.
-	if len(observedWire) > 0 {
+	if len(observedWire) > 0 && h.isMainQUICConn(conn) {
 		h.sense.Record(a2al.NodeIDFromAddress(expectRemote), observedWire)
 	}
 	for _, rec := range receivedRecs {
@@ -1686,13 +1727,20 @@ func (e *controlStreamError) Error() string { return e.cause.Error() }
 func (e *controlStreamError) Unwrap() error { return e.cause }
 
 func (h *Host) dialAndAgentRoute(ctx context.Context, localCert tls.Certificate, expectRemote a2al.Address, udpAddr *net.UDPAddr) (quic.Connection, error) {
+	return h.dialAndAgentRouteWithTransport(ctx, h.quicTr, localCert, expectRemote, udpAddr)
+}
+
+func (h *Host) dialAndAgentRouteWithTransport(ctx context.Context, tr *quic.Transport, localCert tls.Certificate, expectRemote a2al.Address, udpAddr *net.UDPAddr) (quic.Connection, error) {
+	if tr == nil {
+		tr = h.quicTr
+	}
 	cliTLS, err := quicClientTLSWithCert(localCert, expectRemote)
 	if err != nil {
 		return nil, err
 	}
-	h.log.Debug("quic dial", "src", h.quicTr.Conn.LocalAddr(), "dst", udpAddr, "remote_aid", expectRemote)
+	h.log.Debug("quic dial", "src", tr.Conn.LocalAddr(), "dst", udpAddr, "remote_aid", expectRemote)
 	t0 := time.Now()
-	conn, err := h.quicTr.Dial(ctx, udpAddr, cliTLS, defaultQUICConfig())
+	conn, err := tr.Dial(ctx, udpAddr, cliTLS, defaultQUICConfig())
 	if err != nil {
 		return nil, err
 	}
@@ -1738,26 +1786,75 @@ func (h *Host) Accept(ctx context.Context) (*AgentConn, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Route incoming punch connections to the waiting punchDial goroutine.
+		// Route incoming punch connections to an active punchDial goroutine.
 		state := conn.ConnectionState().TLS
 		if remote, rErr := peerAddrFromTLSState(state); rErr == nil {
-			if v, ok := h.punchExpect.Load(remote); ok {
-				// Notify the DHT subsystem of the confirmed punch path so health
-				// counters are updated alongside the peer-face address cache.
-				if udpRemote, ok2 := conn.RemoteAddr().(*net.UDPAddr); ok2 && udpRemote != nil {
-					h.node.NotePeerDialSuccess(a2al.NodeIDFromAddress(remote), udpRemote, 0)
-				}
-				ch := v.(chan quic.Connection)
-				select {
-				case ch <- conn:
-				default:
-					_ = conn.CloseWithError(0, "punch: expect queue full")
-				}
+			if h.deliverPunchExpect(remote, conn) {
 				continue
 			}
 		}
 		return h.agentConnFromQUIC(ctx, conn, h.addr)
 	}
+}
+
+func (h *Host) registerPunchExpect(remote a2al.Address, ch chan quic.Connection) func() {
+	h.punchExpectMu.Lock()
+	if h.punchExpect == nil {
+		h.punchExpect = make(map[a2al.Address][]chan quic.Connection)
+	}
+	h.punchExpect[remote] = append(h.punchExpect[remote], ch)
+	h.punchExpectMu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			h.punchExpectMu.Lock()
+			list := h.punchExpect[remote]
+			for i, c := range list {
+				if c == ch {
+					list = append(list[:i], list[i+1:]...)
+					break
+				}
+			}
+			if len(list) == 0 {
+				delete(h.punchExpect, remote)
+			} else {
+				h.punchExpect[remote] = list
+			}
+			h.punchExpectMu.Unlock()
+		})
+	}
+}
+
+func (h *Host) deliverPunchExpect(remote a2al.Address, conn quic.Connection) bool {
+	h.punchExpectMu.Lock()
+	list := h.punchExpect[remote]
+	if len(list) == 0 {
+		h.punchExpectMu.Unlock()
+		return false
+	}
+	var target chan quic.Connection
+	for _, ch := range list {
+		select {
+		case ch <- conn:
+			target = ch
+		default:
+		}
+		if target != nil {
+			break
+		}
+	}
+	h.punchExpectMu.Unlock()
+
+	// Notify the DHT subsystem of the confirmed punch path so health
+	// counters are updated alongside the peer-face address cache.
+	if udpRemote, ok := conn.RemoteAddr().(*net.UDPAddr); ok && udpRemote != nil {
+		h.node.NotePeerDialSuccess(a2al.NodeIDFromAddress(remote), udpRemote, 0)
+	}
+	if target == nil {
+		_ = conn.CloseWithError(0, "punch: expect queue full")
+	}
+	return true
 }
 
 // AcceptShared returns the next AgentConn established over a shared ICE
@@ -1973,7 +2070,7 @@ func outboundIPv4() net.IP {
 // firstInterfaceGUA returns the first globally-routable IPv6 address on an
 // up, non-loopback interface.
 func firstInterfaceGUA() net.IP {
-	ifaces, err := net.Interfaces()
+	ifaces, err := netif.Interfaces()
 	if err != nil {
 		return nil
 	}
@@ -1981,7 +2078,7 @@ func firstInterfaceGUA() net.IP {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		addrs, err := iface.Addrs()
+		addrs, err := netif.InterfaceAddrs(&iface)
 		if err != nil {
 			continue
 		}

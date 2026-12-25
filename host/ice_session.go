@@ -76,10 +76,23 @@ type iceSession struct {
 	remoteEOC     chan struct{}
 	remoteEOCOnce sync.Once
 
+	// punchSeen is closed exactly once when the first DCUtR frame arrives. The
+	// callee-side deferred-gather window is counted from this moment.
+	punchSeen     chan struct{}
+	punchSeenOnce sync.Once
+
 	// closeAgentOnce serializes Agent.Close. pion taskloop.Close is not safe
 	// for concurrent callers: two Close can both pass Err() then close(done).
 	closeAgentOnce sync.Once
 	agentClosed    atomic.Bool
+
+	// gatherOnce serializes agent.GatherCandidates so candidate gathering can
+	// optionally yield a brief head start to Round-1 DCUtR punch without ever
+	// gathering twice. sawPunch records whether any DCUtR frame arrived so a
+	// legacy non-DCUtR peer's "eoc" releases deferred gathering immediately.
+	gatherOnce sync.Once
+	gatherErr  error
+	sawPunch   atomic.Bool
 
 	// Unselected candidate pruning (ice_prune.go).
 	cnet         *candidateNet
@@ -449,10 +462,25 @@ func newICEAgent(urls []*stun.URI, hostOnly, disableRelay bool, networkTypes []i
 //
 // Returns the session and the remote ICE credentials needed by completeICESession.
 // If the remote hub reports the target is not registered, the error wraps ErrNoAgent.
+func (s *iceSession) ensureGathered() error {
+	if s == nil || s.agent == nil || s.agentClosed.Load() {
+		return errors.New("a2al/host: ice agent closed before gather")
+	}
+	s.gatherOnce.Do(func() {
+		s.gatherErr = s.agent.GatherCandidates()
+	})
+	return s.gatherErr
+}
+
 func startICESession(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly, disableRelay bool, networkTypes []ice.NetworkType, hintRemotes []iceHint) (*iceSession, [2]string, error) {
+	return startICESessionOpts(ctx, wsURL, urls, controlling, hostOnly, disableRelay, networkTypes, hintRemotes, false)
+}
+
+func startICESessionOpts(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly, disableRelay bool, networkTypes []ice.NetworkType, hintRemotes []iceHint, deferGather bool) (*iceSession, [2]string, error) {
 	sess := &iceSession{
 		punchCh:   make(chan signaling.Frame, 8),
 		remoteEOC: make(chan struct{}),
+		punchSeen: make(chan struct{}),
 	}
 	ok := false
 	defer func() {
@@ -575,6 +603,8 @@ func startICESession(ctx context.Context, wsURL string, urls []*stun.URI, contro
 				}
 				return
 			case "punch-init", "punch-ack", "punch-go":
+				sess.sawPunch.Store(true)
+				sess.punchSeenOnce.Do(func() { close(sess.punchSeen) })
 				// Route punch frames to DCUtR handler (non-blocking; drop if full).
 				select {
 				case sess.punchCh <- fr:
@@ -620,9 +650,11 @@ func startICESession(ctx context.Context, wsURL string, urls []*stun.URI, contro
 		_ = agent.AddRemoteCandidate(cand)
 	}
 
-	// --- 7. Begin candidate gathering (non-blocking; candidates trickle via OnCandidate) ---
-	if err := agent.GatherCandidates(); err != nil {
-		return nil, [2]string{}, err
+	// --- 7. Begin candidate gathering (unless yielding a brief head start to Round-1 punch) ---
+	if !deferGather {
+		if err := sess.ensureGathered(); err != nil {
+			return nil, [2]string{}, err
+		}
 	}
 
 	ok = true
@@ -831,6 +863,9 @@ func (s *iceSession) salvageableRemoteCandidates() []ice.Candidate {
 // Gating on "eoc" avoids mistaking a remote that is still gathering (slow STUN
 // round trip, high-latency trickle) for one that has definitively failed.
 func completeICESession(ctx context.Context, sess *iceSession, controlling bool, remoteCred [2]string) error {
+	if err := sess.ensureGathered(); err != nil {
+		return err
+	}
 	dialCtx, dialCancel := context.WithCancel(ctx)
 	defer dialCancel()
 

@@ -45,8 +45,9 @@ const (
 
 // modeBConn is a single Mode B (DHT control-plane) QUIC connection entry.
 type modeBConn struct {
-	qc     quic.Connection
-	cancel context.CancelFunc // cancels the runReadLoop goroutine
+	qc           quic.Connection
+	cancel       context.CancelFunc // cancels the runReadLoop goroutine
+	onMainSocket bool               // true when qc rides on h.quicTr (DCUtR), false for pion/ice ephemeral sockets
 }
 
 // DHTpunchPool implements dht.PunchTransport for the host layer.
@@ -214,13 +215,25 @@ func (p *DHTpunchPool) HandleIncomingPunch(ctx context.Context, callerNodeID a2a
 // The old loop exits naturally when its underlying QUIC connection closes.
 func (p *DHTpunchPool) addConn(nodeID a2al.NodeID, qc quic.Connection) {
 	ctx, cancel := context.WithCancel(context.Background())
-	mb := &modeBConn{qc: qc, cancel: cancel}
+	onMain := p.h != nil && p.h.isMainQUICConn(qc)
+	mb := &modeBConn{qc: qc, cancel: cancel, onMainSocket: onMain}
 
 	p.mu.Lock()
 	p.pool[nodeID] = mb
 	p.mu.Unlock()
 
 	go p.runReadLoop(ctx, nodeID, qc)
+}
+
+// IsMainSocketConn reports whether the active Mode B connection for nodeID
+// rides on the host's main QUIC socket (DCUtR punch) rather than a separate
+// ephemeral pion/ice socket. Implements dht's optional main-socket check so
+// ephemeral ICE socket addresses are never fed into main-socket natsense.
+func (p *DHTpunchPool) IsMainSocketConn(nodeID a2al.NodeID) bool {
+	p.mu.Lock()
+	mb, ok := p.pool[nodeID]
+	p.mu.Unlock()
+	return ok && mb.onMainSocket
 }
 
 // removeConn removes a connection from the pool and cancels its read loop.

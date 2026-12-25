@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/stun/v2"
@@ -34,6 +35,81 @@ const noAgentRetryDelay = 3 * time.Second
 // (~1–5 s on cooperative NATs) while bounding the wait on stuck hubs so that
 // the winner can be returned promptly.
 const iceHubTimeout = 30 * time.Second
+
+// punchHeadStartMaxWait caps the brief Happy-Eyeballs head start given to
+// single-socket DCUtR Round 1 before multi-socket pion/ice GatherCandidates
+// begins on shared-socket NAT hosts. Released immediately once Round 1 fires
+// (+20 ms), on punch setup error, or when a non-DCUtR peer sends "eoc" without
+// any punch frame; 550 ms is the worst-case ceiling (e.g. TURN relay fallback).
+const punchHeadStartMaxWait = 550 * time.Millisecond
+
+// punchHeadStartAbsMax bounds how long a callee-side session (anchorOnPunch)
+// holds deferred ICE gathering while it has seen no punch frame at all and no
+// "eoc" yet. The 550 ms window above is then counted from the first punch
+// frame, so slow signaling cannot expire it before Round 1 can fire.
+const punchHeadStartAbsMax = 1500 * time.Millisecond
+
+// shouldDeferICEGather gates deferred pion/ice gathering on:
+//
+//	shared socket ∧ this session runs punch ∧ non-public bind ∧ no active UPnP.
+//
+// Intentionally does not exempt HasTrustedV4 so false-FullCone / multi-tier
+// CGNAT nodes with partial consensus are also shielded from ephemeral STUN bursts.
+func (h *Host) shouldDeferICEGather(willPunch bool) bool {
+	if !willPunch || h.stunProber == nil {
+		return false
+	}
+	if h.hasActiveUPnP() {
+		return false
+	}
+	return h.sense == nil || !h.sense.IsV4BindPublic()
+}
+
+// anchorOnPunch (callee side) starts the punchHeadStartMaxWait window at the
+// first punch frame instead of at call time; until then only eoc-without-punch,
+// ctx, or punchHeadStartAbsMax release the hold. Caller sessions pass false
+// and keep the original fixed window.
+func waitPunchHeadStart(ctx context.Context, sess *iceSession, deferICE bool, fired <-chan struct{}, anchorOnPunch bool) {
+	if !deferICE || fired == nil {
+		return
+	}
+	limit := punchHeadStartMaxWait
+	var punchSeen <-chan struct{}
+	if anchorOnPunch && sess != nil && sess.punchSeen != nil {
+		limit = punchHeadStartAbsMax
+		punchSeen = sess.punchSeen
+	}
+	t := time.NewTimer(limit)
+	defer t.Stop()
+	var eocCh <-chan struct{}
+	if sess != nil {
+		eocCh = sess.remoteEOC
+	}
+	for {
+		select {
+		case <-fired:
+			return
+		case <-t.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-punchSeen:
+			punchSeen = nil
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
+			}
+			t.Reset(punchHeadStartMaxWait)
+		case <-eocCh:
+			eocCh = nil
+			if sess == nil || !sess.sawPunch.Load() {
+				return
+			}
+		}
+	}
+}
 
 // closeUnusedICEAfterJoin runs when punch wins and ICE is unused.
 // Close the ICE session immediately (unblocks Dial/Accept via loop.Done);
@@ -210,6 +286,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 	}
 
 	hints := h.iceCache.Hints(expectRemote)
+	deferICE := h.shouldDeferICEGather(expectRemote != (a2al.Address{}))
 
 	// Retry loop for noagent (callee momentarily reconnecting).
 	var (
@@ -225,7 +302,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 			case <-time.After(noAgentRetryDelay):
 			}
 		}
-		sess, remoteCred, err = startICESession(ctx, wsURL, iceURLs, true, false, disableRelay, h.cfg.ICENetworkTypes, hints)
+		sess, remoteCred, err = startICESessionOpts(ctx, wsURL, iceURLs, true, false, disableRelay, h.cfg.ICENetworkTypes, hints, deferICE)
 		if !errors.Is(err, ErrNoAgent) {
 			break
 		}
@@ -257,7 +334,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 		fromICE   bool
 		isRelayed bool
 		pathEnd   bool // sentinel: goroutine finished
-		err      error
+		err       error
 		tr        *quic.Transport // ICE path only; non-nil when ICE won (not relayed)
 		ra        *net.UDPAddr    // ICE path only; remote UDP addr of selected pair
 	}
@@ -270,9 +347,17 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 	// at 5 as a reasonable bound — punch goroutine forwards continuously while
 	// the race loop drains ch, so momentary overflow is the only risk.
 	ch := make(chan connResult, 5)
+	round1Fired := make(chan struct{})
+	var closeFiredOnce sync.Once
+	markRound1Fired := func() { closeFiredOnce.Do(func() { close(round1Fired) }) }
 
 	// ICE goroutine: complete connectivity checks then dial QUIC over ICE.
 	go func() {
+		waitPunchHeadStart(raceCtx, sess, deferICE, round1Fired, false)
+		if err := raceCtx.Err(); err != nil {
+			ch <- connResult{pathEnd: true, err: err}
+			return
+		}
 		if iErr := completeICESession(raceCtx, sess, true, remoteCred); iErr != nil {
 			h.salvageICESession(expectRemote, sess)
 			ch <- connResult{pathEnd: true, err: iErr}
@@ -321,7 +406,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 	// budget, giving onConn maximum fallback candidates.
 	go func() {
 		punchOutCh := make(chan punchWin, 2)
-		punchErr := h.punchDial(raceCtx, sess, true, localCert, expectRemote, defaultQUICConfig(), punchOutCh)
+		punchErr := h.punchDial(raceCtx, sess, true, localCert, expectRemote, defaultQUICConfig(), punchOutCh, markRound1Fired)
 		if punchErr != nil {
 			ch <- connResult{pathEnd: true, err: punchErr}
 			return
@@ -453,8 +538,9 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 		hints = h.iceCache.Hints(expectRemote)
 	}
 	iceURLs := h.mergeICEURLs(ctx)
+	deferICE := h.shouldDeferICEGather(expectRemote != zeroAddr)
 
-	sess, remoteCred, err := startICESession(ctx, wsURL, iceURLs, false, false, disableRelay, h.cfg.ICENetworkTypes, hints)
+	sess, remoteCred, err := startICESessionOpts(ctx, wsURL, iceURLs, false, false, disableRelay, h.cfg.ICENetworkTypes, hints, deferICE)
 	if err != nil {
 		return nil, nil, false, false, nil, err
 	}
@@ -489,9 +575,17 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 	// at 5 as a reasonable bound — punch goroutine forwards continuously while
 	// the race loop drains ch, so momentary overflow is the only risk.
 	ch := make(chan connResult, 5)
+	round1Fired := make(chan struct{})
+	var closeFiredOnce sync.Once
+	markRound1Fired := func() { closeFiredOnce.Do(func() { close(round1Fired) }) }
 
 	// ICE goroutine: complete controlled-side connectivity checks then accept QUIC.
 	go func() {
+		waitPunchHeadStart(raceCtx, sess, deferICE, round1Fired, true)
+		if err := raceCtx.Err(); err != nil {
+			ch <- connResult{pathEnd: true, err: err}
+			return
+		}
 		if iceErr := completeICESession(raceCtx, sess, false, remoteCred); iceErr != nil {
 			if expectRemote != zeroAddr {
 				h.salvageICESession(expectRemote, sess)
@@ -564,21 +658,22 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 	// when punch wins (closeUnusedICEAfterJoin).
 	go func() {
 		if expectRemote == zeroAddr {
+			markRound1Fired()
 			ch <- connResult{pathEnd: true, err: fmt.Errorf("punch: expectRemote not set")}
 			return
 		}
 		punchOutCh := make(chan punchWin, 2)
-		punchErr := h.punchDial(raceCtx, sess, false, cert, expectRemote, qcfg, punchOutCh)
+		punchErr := h.punchDial(raceCtx, sess, false, cert, expectRemote, qcfg, punchOutCh, markRound1Fired)
 		if punchErr != nil {
 			ch <- connResult{pathEnd: true, err: punchErr}
 			return
 		}
 		for w := range punchOutCh {
-		ch <- connResult{
-			qc:       w.qc,
-			peerUDP:  w.peer,
-			teardown: w.teardown,
-		}
+			ch <- connResult{
+				qc:       w.qc,
+				peerUDP:  w.peer,
+				teardown: w.teardown,
+			}
 		}
 		ch <- connResult{pathEnd: true}
 	}()
@@ -821,11 +916,11 @@ func (h *Host) AcceptICEViaSignal(ctx context.Context, localAgent, expectRemote 
 //   - MaxIdleTimeout 5min: "仅路由途中偶遇 idle timeout 自然断开" (§7 table)
 func modeBQUICConfig() *quic.Config {
 	return &quic.Config{
-		HandshakeIdleTimeout: 10 * time.Second,
-		MaxIdleTimeout:       5 * time.Minute,
-		MaxIncomingStreams:   100,
+		HandshakeIdleTimeout:  10 * time.Second,
+		MaxIdleTimeout:        5 * time.Minute,
+		MaxIncomingStreams:    100,
 		MaxIncomingUniStreams: 10,
-		KeepAlivePeriod:     20 * time.Second,
+		KeepAlivePeriod:       20 * time.Second,
 	}
 }
 
@@ -926,8 +1021,9 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 	}
 
 	hints := h.iceCache.Hints(expectRemote)
+	deferICE := h.shouldDeferICEGather(expectRemote != (a2al.Address{}))
 
-	// startICESession instead of runICESession so completeICESession can run
+	// startICESessionOpts instead of runICESession so completeICESession can run
 	// in parallel with punchDial below.
 	var (
 		sess       *iceSession
@@ -942,7 +1038,7 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 			case <-time.After(noAgentRetryDelay):
 			}
 		}
-		sess, remoteCred, lerr = startICESession(ctx, wsURL, iceURLs, true, false, true, h.cfg.ICENetworkTypes, hints)
+		sess, remoteCred, lerr = startICESessionOpts(ctx, wsURL, iceURLs, true, false, true, h.cfg.ICENetworkTypes, hints, deferICE)
 		if !errors.Is(lerr, ErrNoAgent) {
 			break
 		}
@@ -978,9 +1074,17 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 	defer raceCancel()
 
 	ch := make(chan dhtResult, 5)
+	round1Fired := make(chan struct{})
+	var closeFiredOnce sync.Once
+	markRound1Fired := func() { closeFiredOnce.Do(func() { close(round1Fired) }) }
 
 	// ICE goroutine.
 	go func() {
+		waitPunchHeadStart(raceCtx, sess, deferICE, round1Fired, false)
+		if err := raceCtx.Err(); err != nil {
+			ch <- dhtResult{pathEnd: true, err: err}
+			return
+		}
 		if iErr := completeICESession(raceCtx, sess, true, remoteCred); iErr != nil {
 			h.salvageICESession(expectRemote, sess)
 			ch <- dhtResult{pathEnd: true, err: iErr}
@@ -1025,16 +1129,16 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 	// socket, existing natsense-warmed NAT mapping).
 	go func() {
 		punchOutCh := make(chan punchWin, 2)
-		if pErr := h.punchDial(raceCtx, sess, true, cert, expectRemote, modeBQUICConfig(), punchOutCh); pErr != nil {
+		if pErr := h.punchDial(raceCtx, sess, true, cert, expectRemote, modeBQUICConfig(), punchOutCh, markRound1Fired); pErr != nil {
 			ch <- dhtResult{pathEnd: true, err: pErr}
 			return
 		}
 		for w := range punchOutCh {
-		ch <- dhtResult{
-			qc:       w.qc,
-			peerUDP:  w.peer,
-			teardown: w.teardown,
-		}
+			ch <- dhtResult{
+				qc:       w.qc,
+				peerUDP:  w.peer,
+				teardown: w.teardown,
+			}
 		}
 		ch <- dhtResult{pathEnd: true}
 	}()

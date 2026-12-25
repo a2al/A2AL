@@ -6,6 +6,7 @@ package natsense
 import (
 	"net"
 	"testing"
+	"time"
 
 	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/protocol"
@@ -468,5 +469,41 @@ func TestPublishNatType_mappingProbeSymmetricIsPublished(t *testing.T) {
 
 	if got := s.PublishNatType(); got != NATSymmetric {
 		t.Errorf("PublishNatType = %d, want NATSymmetric when mapping probe confirms symmetric", got)
+	}
+}
+
+func TestFirstSeenV4PortForIP_IgnoresOldHeartbeatAndOtherIP(t *testing.T) {
+	s := NewSense(3)
+	var r1, r2, r3 a2al.NodeID
+	r1[0], r2[0], r3[0] = 1, 2, 3
+
+	ip := net.ParseIP("203.0.113.9")
+	otherIP := net.ParseIP("198.51.100.8")
+
+	oldW, _ := protocol.FormatObservedUDP(ip, 54100)
+	newW, _ := protocol.FormatObservedUDP(ip, 54120)
+	spoofW, _ := protocol.FormatObservedUDP(otherIP, 60000)
+
+	s.Record(r1, oldW)
+	time.Sleep(15 * time.Millisecond)
+	s.Record(r2, newW)
+	time.Sleep(15 * time.Millisecond)
+	// Heartbeat on old mapping refreshes r1's lastAt, and another IP appears newer.
+	s.Record(r1, oldW)
+	s.Record(r3, spoofW)
+
+	if s.HasTrustedV4() {
+		t.Fatal("HasTrustedV4 = true, want false when 3 reporters saw distinct endpoints")
+	}
+	gotPort, _, ok := s.FirstSeenV4PortForIP(ip)
+	if !ok || gotPort != 54120 {
+		t.Fatalf("FirstSeenV4PortForIP = (%d, %v), want (54120, true); old port heartbeat must not pull observation back", gotPort, ok)
+	}
+
+	// Once 3 reporters agree on one port, HasTrustedV4 becomes true.
+	s.Record(r1, newW)
+	s.Record(r3, newW)
+	if !s.HasTrustedV4() {
+		t.Fatal("HasTrustedV4 = false, want true once 3 reporters agree on 203.0.113.9:54120")
 	}
 }

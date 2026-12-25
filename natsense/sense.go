@@ -47,9 +47,10 @@ const defaultMinAgree = 3
 // blocked by leftover votes.
 const voteTTL = 15 * time.Minute
 
-// vote records the time a particular reporter last confirmed our endpoint.
+// vote records when a particular reporter first and most recently confirmed our endpoint.
 type vote struct {
-	at time.Time
+	firstAt time.Time
+	at      time.Time
 }
 
 // probeResultTTL is how long an active probe result is considered fresh.
@@ -299,12 +300,17 @@ func (s *Sense) Record(reporter a2al.NodeID, observed []byte) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	now := time.Now()
 	m, ok := s.votes[key]
 	if !ok {
 		m = make(map[nodeIDKey]vote)
 		s.votes[key] = m
 	}
-	m[z] = vote{at: time.Now()}
+	first := now
+	if prev, exists := m[z]; exists && prev.at.After(now.Add(-voteTTL)) && !prev.firstAt.IsZero() {
+		first = prev.firstAt
+	}
+	m[z] = vote{firstAt: first, at: now}
 	s.observedPorts[port] = struct{}{}
 }
 
@@ -370,6 +376,67 @@ func (s *Sense) TrustedUDP() (host string, port uint16, ok bool) {
 		return h, uint16(p64), true
 	}
 	return "", 0, false
+}
+
+// HasTrustedV4 reports whether any IPv4 host:port entry currently holds
+// consensus (>= effectiveMin live reporters).
+func (s *Sense) HasTrustedV4() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := time.Now().Add(-voteTTL)
+	return s.trustedV4IPLocked(cutoff) != nil
+}
+
+// FirstSeenV4PortForIP returns the most recently allocated (by earliest live
+// firstAt of that host:port key) external port observed on targetIP within
+// voteTTL. Filtering by a caller-verified public IP prevents single-vote IP
+// spoofing, while ordering by key firstAt (rather than lastAt) prevents
+// keepalive replies on old NAT mappings from pulling a sequential NAT's
+// observed port back to an older mapping.
+func (s *Sense) FirstSeenV4PortForIP(targetIP net.IP) (port uint16, firstAt time.Time, ok bool) {
+	v4 := targetIP.To4()
+	if v4 == nil {
+		return 0, time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := time.Now().Add(-voteTTL)
+	for key, reps := range s.votes {
+		host, ps, err := net.SplitHostPort(key)
+		if err != nil {
+			continue
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !v4.Equal(ip.To4()) {
+			continue
+		}
+		p64, err := strconv.ParseUint(ps, 10, 16)
+		if err != nil || p64 == 0 {
+			continue
+		}
+		var keyFirst time.Time
+		for _, v := range reps {
+			if !v.at.After(cutoff) {
+				continue
+			}
+			t := v.firstAt
+			if t.IsZero() {
+				t = v.at
+			}
+			if keyFirst.IsZero() || t.Before(keyFirst) {
+				keyFirst = t
+			}
+		}
+		if keyFirst.IsZero() {
+			continue
+		}
+		if !ok || keyFirst.After(firstAt) {
+			port = uint16(p64)
+			firstAt = keyFirst
+			ok = true
+		}
+	}
+	return port, firstAt, ok
 }
 
 // TrustedUDPAll returns all observed keys (host:port strings) that have

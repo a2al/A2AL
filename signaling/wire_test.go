@@ -49,3 +49,24 @@ func TestFrameRoundTrip_eoc(t *testing.T) {
 		t.Fatalf("mismatch: %+v", got)
 	}
 }
+
+func TestFrameRoundTrip_punchAckDelayPreservesVerbatimTs(t *testing.T) {
+	f := Frame{
+		T:        "punch-ack",
+		Addrs:    []string{"203.0.113.10:55100"},
+		Ts:       1700000001234,
+		AckDelay: 65,
+		Nat:      4,
+	}
+	b, err := EncodeFrame(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeFrame(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Ts != f.Ts || got.AckDelay != 65 || got.Nat != 4 || len(got.Addrs) != 1 {
+		t.Fatalf("punch-ack round-trip mismatch: %+v", got)
+	}
+}
