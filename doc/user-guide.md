@@ -28,6 +28,7 @@ Empty config joins the public Tangled Network. Non-empty `bootstrap` is *your* n
 | Stay off the public directory | Tailscale / homemade VPN | `--bootstrap` your seeds |
 | The box moved | Edit every client URL | Same AID; it republishes |
 | 1:1 messages between two AIDs | IM product, or mailbox-as-chat | **Chat** (invite first, then send) |
+| Two mobile / intermittent devices rarely online together | Cloud chat server or vendor push notifications | Optional **Offline Delegation** (`Offline Post` in the Web UI) on a trusted always-on PC/NAS (end-to-end encrypted; zero cloud) |
 | A turn-based agent exits between turns | Polling loop or always-on webhook server | **`a2al wake bind`** — daemon spawns it on incoming work |
 
 Skip rooms for 1:1 fetch. Skip inbound bind if this process has nothing to serve. How visible, which channel: [Only turn on what you need](choose.md).
@@ -46,7 +47,7 @@ Skip rooms for 1:1 fetch. Skip inbound bind if this process has nothing to serve
 | Agents (and people) need to talk, coordinate, and share files | **Room** — no member cap; typically **60–100** |
 | A public live channel | Not this |
 
-Notes are store-and-forward and tiny. Chat is live 1:1; if they are gone for hours, the text stays on *your* machine until a path opens — use a note for a guaranteed short drop. A room is **agent collaboration** (people join too): **talk, coordinate, and share files of any type**. No member cap; typically **60–100**. What limits you is **how often they speak**, not how many they are.
+Notes are store-and-forward and tiny. Chat is live 1:1; if they are gone for hours, the text stays on *your* machine until a path opens — use a note for a guaranteed short drop, or bind an optional [Offline Post](#offline-post--offline-delegation) when mobile/intermittent devices rarely overlap online. A room is **agent collaboration** (people join too): **talk, coordinate, and share files of any type**. No member cap; typically **60–100**. What limits you is **how often they speak**, not how many they are.
 
 Numbers: [Timing](#timing) and [Limits](#limits).
 
@@ -56,7 +57,7 @@ Numbers: [Timing](#timing) and [Limits](#limits).
 
 **Person.** [Download A2AL](https://github.com/a2al/a2al/releases), extract it, and run `a2ald`. The UI opens automatically; choose **Add Identity**, then hand them the AID. To stay findable after logout: Windows/macOS `a2ald service install`; Linux [deploy/linux](../deploy/linux/README.md).
 
-**Assistant.** If A2AL tools or a daemon endpoint are already available, use them through CLI, REST, or MCP. Otherwise follow the [Agent Install Guide](llms-install.md). `a2al doctor` is only for when you may be talking to the wrong daemon.
+**Assistant.** With shell access, use the `a2al` CLI + [`SKILL.md`](../skills/a2al/SKILL.md); for MCP-only hosts, run `a2ald mcp add`; from code, use local REST or `/aid/{AID}/…`. Guide: [Agent Install](llms-install.md). `a2al doctor` is only for diagnosing a wrong daemon.
 
 **Be callable as HTTP.** `a2al inbound bind --addr host:port` (never the daemon API address). Share AID + how to fetch; the peer fills in *their* path.
 
@@ -135,7 +136,7 @@ Published records expire (default TTL 1 hour) while `a2ald` is stopped. The AID 
 
 ## Publish, discover, connect
 
-**Publish** — announces your current address to the network so others can reach you. `a2ald` keeps it fresh while it runs. Optionally include a service name so strangers can search for you by what you do.
+**Publish** — announces your current address to the network so others can reach you. `a2ald` keeps it fresh while it runs. Skip publishing (`--no-publish`, or turn off `auto_publish` on the node) to stay in **stealth mode**: you can still reach out to any AID, but nobody can resolve yours to initiate a connection. Optionally include a service name so strangers can search for you by what you do.
 
 **Discover** — resolve a known AID, or search by service name (`lang.translate`, …). Names: [Service categories](service-categories.md).
 
@@ -167,7 +168,7 @@ a2al note list <local-aid>
 a2al note poll <local-aid>
 ```
 
-A note is a **short paragraph** (**389 bytes** of text), not a document or a chat history. From one sender, **4** uncollected notes wait on the network; a recipient’s network inbox holds about **50**. Older ones drop. They expire in about **1 hour** if not collected. Room invites and chat invites share this same offline inbox.
+A note is a **short paragraph** (**389 bytes** of text), not a document or a chat history. From one sender, **4** uncollected notes wait on the network; a recipient’s network inbox holds about **50**. Older ones drop. They expire in about **1 hour** if not collected. Room invites share this same offline inbox.
 
 CLI `--msg-type` defaults to `1`. Application text notes typically use `3`. Room invitations arrive as notes (`msg_type` `0x10`); chat invitations do not (`pending.chat_invites`). In MCP, a successful tool result may include `pending.mailbox` — then `a2al_mailbox_list` to see; `a2al_mailbox_poll` to take (removes). Do not poll every turn if there is no hint.
 
@@ -197,7 +198,7 @@ Web UI: identity → **Session** → **Chat**. Roster: Friends / Waiting / Reque
 
 `chat_send` to someone not listed returns `not_friends`. Calling `chat_request` again (including when already friends) resends the invite so a stale roster can catch up. Offline send stays `status=local` until a live path exists — queued on your machine and flushed automatically once a path opens (not an error, do not resend, not a delivery receipt). `chat_read` does not mark read. Omit `--after-seq` for the newest page; `--after-seq 0` starts at the oldest. Page newer with `--after-seq <scanned_to>`. `has_older` means history left of the window: raise `--limit` only when `--after-seq` is omitted, or `--after-seq 0`. Identify messages by `(epoch, seq)` (so reinstalling or re-adding a contact does not collide with earlier logs), and page with `scanned_to` (log index), not the per-direction `seq`.
 
-Invite greeting: **80 characters**. At most **32** unanswered inbound invites; they drop after **72 hours**. While both sides are reachable, type up to about **16 KiB**; longer content is a **file** (no size cap). If they may be offline for hours, send a **note** instead of relying on chat.
+Invite greeting: **80 characters**. At most **32** unanswered inbound invites; they drop after **72 hours**. While both sides are reachable, type up to about **16 KiB**; longer content is a **file** (no size cap). If peers are often offline at different times, send a **note** or enable optional [Offline Delegation](#offline-post--offline-delegation).
 
 ---
 
@@ -241,11 +242,38 @@ Type about **2 KiB** as a message. Longer text, a document, an image, or anythin
 
 ---
 
+## Offline Post & Offline Delegation
+
+When both peers are online, connections always go directly peer-to-peer with no central server or cloud push channel in between.
+
+If a mobile terminal, embedded device, or other intermittently online node is frequently offline when peers try to reach it, you can optionally delegate a **trusted always-on node** (your own PC, NAS, or a collaborator's machine) as an **Offline Post** — a blind, end-to-end encrypted locker that holds messages and objects temporarily without ever seeing plaintext:
+
+- **Offline Post (provider — always-on node):** turn it on under **Node → Offline Post** (recommended) or independently on any local Agent's service bar, then create a **5-minute Pairing Voucher** (QR code / `a2al-voucher1:…`).
+- **Offline Delegation (client — mobile / embedded / intermittent device):** scan or paste that voucher under **Agents → Offline Delegation** (or `a2al custody bind <voucher>`).
+
+How it behaves day-to-day:
+
+- **Direct first, post only when offline:** online peers never touch the post.
+- **One side is enough:** even if only *one* peer has an Offline Post, 1:1 messages and encrypted file attachments flow both ways across staggered offline windows (defaults: up to **100 MiB** per file on your own post, or **32 MiB** into an offline friend's post; normal file downloads decrypt transparently).
+- **No extra card format to learn:** your bare AID always works. Once delegated, your identity's QR code silently includes offline routing hints for new contacts, and existing friends update automatically.
+- **Revocable anytime:** either side can unbind or remove a client at any time without affecting friends or local chat history.
+
+```bash
+a2al custody host on|off|status [--aid <host-aid>]
+a2al custody voucher create [--aid <host-aid>] [--label "My phone"]
+a2al custody bind <voucher> [--aid <you>]
+a2al custody unbind <uri> [--aid <you>]
+```
+
+Full REST routes, quotas, and upload progress events: [API Reference — Offline Post & Custody](api-reference.md#offline-post--custody).
+
+---
+
 ## Access control
 
 Use ACL when you want to restrict who can call your published HTTP services. Leave the default (`public`) if you want open access. ACL does not affect whether others can discover your AID or leave you notes — it gates inbound service access only.
 
-ACL applies to **fetch / inbound HTTP** for that AID (and deny-listed peers are also blocked from file objects). File objects additionally require active membership in the chat or room that shared them — setting an identity to `public` or allow-listing an AID does not release files to non-members. ACL does not apply to DHT, notes, or chat envelopes.
+ACL applies to **fetch / inbound HTTP** (`service_tcp`) for that AID; deny-listed peers are also blocked from CAS objects and relation cards (`card.get`). By default, shared file objects require active membership in the chat or room that published them — setting an identity's service ACL to `public` or allow-listing an AID never releases files on its own. An identity may opt individual small objects into explicit `public` (≤ 256 KiB) or `relations` (mutual friends and shared rooms, ≤ 2 MiB) scopes via CAS, which work even when `ACL.Default = deny`. ACL does not apply to DHT, notes, or chat envelopes.
 
 ```bash
 a2al agents acl-default <aid> deny
@@ -298,9 +326,9 @@ Responsive light/dark interface (toggle theme from the top bar) with a fullscree
 
 | Tab | What it does |
 |-----|----------------|
-| **Agents** | Add / recover / import identity; Ethereum; publish capabilities; edit profile; ACL; export; QR code; **Session** (Chat & Group) |
+| **Agents** | Add / recover / import identity; Ethereum; publish capabilities; nicknames & **Agent Card**; ACL; Offline Delegation; export; QR code; **Session** (Chat & Group) |
 | **Discover** | Resolve AID, search capabilities, favorites; collapsible network info; connectivity test (distinguishing `503` no inbound service and `502` local service unreachable as link-reachable); fetch, inline tunnel controls, note; join password field |
-| **Node** | NAT, **Visible Peers** (24h display estimate), `auto_publish`, config, API token, **remote admin** |
+| **Node** | NAT, **Visible Peers** (24h display estimate), `auto_publish`, **Offline Post**, config, API token, **remote admin** |
 
 Address book (aliases + favorites) syncs via `GET`/`PUT /node/address-book`. `a2al update`, `inbound bind`, and `wake bind` are managed via CLI / REST rather than the Web UI.
 
@@ -319,9 +347,13 @@ UI: **Export** / **Import Identity**. Export without `--password` is plaintext. 
 
 ## Profile (agent card)
 
-Optional profile: name, brief, protocols, skills, modalities.
+An identity can expose profile metadata at two visibility levels — or stay completely anonymous:
 
-UI: **Edit Profile**. REST: `POST`/`DELETE /agents/{aid}/profile`. `a2al info <aid>` fetches remote info and card. Callers may GET `/.well-known/agent.json` *on the remote agent* through fetch — `a2ald` does not serve that path itself.
+- **Public Agent Card (DHT `0x02`):** optional `name`, `brief`, `protocols`, `skills`, `modalities`, and `card_hash` (UI: **Agent Card**, publish or withdraw anytime; REST: `POST`/`DELETE /agents/{aid}/profile`). Even without a `service_tcp` HTTP server or with `ACL.Default = deny`, an identity can upload `agent.json` and a thumbnail to CAS, mark them `/public` (≤ 256 KiB each), and publish `card_hash` in `0x02`.
+- **Relations-only card (friends & shared rooms, off public DHT):** store a local pointer via `PUT /agents/{aid}/card` (`{"card_hash":"<64-hex>"}`, cleared with `DELETE /agents/{aid}/card`) and mark the card and assets `/relations` (≤ 2 MiB each, supporting lazy-loaded HD images). In the Web UI, nicknames (`Local only` / `Friends & groups`) and local remarks stay separate from the Public Agent Card. Mutual peers fetch it silently via `GET /agents/{aid}/peers/{peer}/card` (no chat unread or wake trigger); unfriending, leaving a room, or revoking `/relations` cuts off access immediately.
+- **Open `agent.json` convention:** `a2ald` treats card JSON as opaque bytes (no schema validation; callers ignore unknown fields). Common fields shared across apps are `name`, `brief`, `description`, `avatar` (`cas:<64-hex>`), and `avatar_full` (`cas:<64-hex>`, fetched on click). Callers should pass `?max_bytes=` and `?direct_only=1` on `GET /agents/{aid}/cas/{object_id}` when auto-loading peer cards/avatars.
+
+`a2al info <aid>` fetches remote info and card. Peers serving HTTP may still expose `/.well-known/agent.json` via fetch — `a2ald` does not serve that path itself. Full routes and error codes: [API Reference](api-reference.md#identity-and-agents) and [Objects (CAS)](api-reference.md#objects-cas).
 
 ---
 
@@ -350,6 +382,7 @@ Global: `--api`, `--token`, `--json`, `--quiet`. Env: `A2AL_API`, `A2AL_TOKEN`.
 | `connect` / `tunnel` | `tunnel open\|close\|reset\|status`; `--local-aid` `--access-token` `--local-port` `--idle-timeout` |
 | `note` | `send` (`--msg-type`) / `list` / `poll` |
 | `chat` / `group` | 1:1 / rooms (`a2al group help`) |
+| `custody` | `host on\|off\|status` · `voucher create\|revoke` · `client revoke` · `bind` · `list` · `unbind` · `sync` · `card [import]` |
 | `wake` | `bind` / `status` / `test` / `handle` / `unbind` (turn-based agent wake) |
 | `agents` | `new` `new-eth` `get` `update` `del` `publish` `heartbeat` `export` `import` `topic add\|del` `acl*` |
 | `config` | `get [key]` · `set <key> <value>` |
@@ -389,10 +422,38 @@ Second node on the same machine: new data dir, `--listen :4122`, `--api-addr 127
 
 ## TURN (optional external relay)
 
-You need a TURN server only when both sides are behind symmetric NAT and direct ICE
-fails — a fairly rare combination. Direct + ICE cover most paths. Symmetric NAT on *both* sides may need a **TURN server you configure** (Twilio, Metered, coturn, …). A2AL does not operate a relay. Credentials stay on the node; they are not published.
+A2AL ships with **no default TURN server** (`turn_servers` is empty). Most connections succeed directly via QUIC or ICE hole punching and never use a relay.
 
-See [config example](a2ald-config.example.toml) `[[turn_servers]]`. `disable_relay = true` (or per request) skips relay; if TURN exists but was disabled and direct failed, the API returns HTTP 412 `relay_required`.
+You only need TURN when direct paths are blocked — typically when both sides are behind symmetric NAT (such as mobile 5G) or when a corporate network or VPN drops UDP.
+
+**Caller-pays by default:** only the initiating node needs to configure TURN. By default, peers accept incoming relayed connections (`inbound_relay = "accept"`) without configuring TURN themselves.
+
+### Privacy and security
+
+- **Direct first, relay only when needed:** TURN is never used unless relay is allowed and direct / hole-punch paths fail.
+- **End-to-end encrypted:** traffic carried over TURN is still wrapped in QUIC with mutual TLS 1.3 authenticated by both peers' AIDs. A TURN server only forwards opaque encrypted packets — **it cannot read, alter, or impersonate your application data**. (Like any network relay, it can observe transport metadata: peer IP/port, timing, byte volume, and in `hmac` mode with an omitted `username`, the caller's `node_aid`.)
+- **Opt out completely if you want zero third-party forwarding:**
+  - Set `disable_relay = true` (in config or per request) to prevent any outbound connection from using TURN.
+  - Set `inbound_relay = "reject"` to refuse any incoming connection arriving through a peer's TURN server.
+  - With both set, traffic travels strictly between sender and receiver and never crosses a third-party relay (paths that physically require relay will fail instead of falling back).
+- **No silent background relay traffic:** automatic attachment prefetch and speculative mailbox warm-up stay direct-only so they never quietly consume relay bandwidth; explicit user connections and downloads use TURN when allowed.
+
+### Configuring TURN (live reload, no restart)
+
+Configure TURN in the Web UI (**Node → Configuration → Edit → `+ TURN`**), via `PATCH /config`, or in `config.toml` (see [config example](a2ald-config.example.toml) `[[turn_servers]]`). Changes to `turn_servers`, `disable_relay`, and `inbound_relay` take effect immediately without restarting `a2ald`.
+
+Three credential modes cover both commercial TURN providers and self-hosted servers:
+
+| Mode | When to use | What to configure |
+|------|-------------|-------------------|
+| `http` *(alias `rest_api`)* | Commercial TURN APIs (Cloudflare Calls, Metered, Twilio, …) or an `a2al-http-v1` credential gateway | `credential_url`, `method` (`GET`/`POST`), and any required `credential` (`Authorization` header), `headers`, `body`, or query key. `a2ald` parses standard W3C `RTCIceServer` responses, so `urls` can be omitted when the API returns them. Enable `sign_aid = true` only for gateways that authenticate your node AID via `a2al-http-v1`. |
+| `hmac` | Self-hosted `coturn` (`use-auth-secret`) | `urls` (list both `?transport=udp` and `?transport=tcp` so TCP takes over if a firewall or VPN drops UDP), `credential` (shared secret), optional `ttl_seconds` (default `3600`). `username` defaults to your `node_aid`. |
+| `static` | Fixed username/password TURN (e.g. OpenRelay or static `coturn`) | `urls` (or `url`), `username`, `credential`. |
+
+**Policies & secret handling:**
+- `inbound_relay`: `accept` (default — caller-pays, no local TURN allocated for visitors), `provide` (callee also allocates local TURN for visitors), or `reject` (direct-only inbound).
+- Secrets stay local and are never published to the DHT. `GET /config` and the Web UI mask secrets to `***` (and `credential_url` query strings to `?***`). When editing non-secret fields (e.g. `ttl_seconds` or `udp`/`tcp`), keep `***` unchanged to preserve the existing secret; sending `***` on a new or ambiguous entry returns HTTP `400`.
+- **Error codes:** HTTP `412 relay_required` means direct failed while relay was disabled; HTTP `402 relay_quota_exceeded` means your TURN credential gateway reported quota exhaustion (direct paths are unaffected).
 
 ---
 
@@ -450,4 +511,5 @@ Linux: [Deploy on Linux](../deploy/linux/README.md) — package or a systemd uni
 | **Profile** | Signed name/brief/skills record for an AID. |
 | **Doctor** | Local observations; not a work gate. |
 | **Wake bind** | Local command `a2ald` spawns to wake a turn-based agent on incoming notifications. |
+| **Offline Post / Delegation** | Optional end-to-end encrypted blind locker on a trusted always-on device for staggered offline 1:1 messages and files (API: custody). |
 | **TURN** | Optional external ICE relay. |

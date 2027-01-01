@@ -11,6 +11,32 @@ GitHub Release notes are derived from each version section below.
 
 ## [Unreleased]
 
+## [0.3.7] - 2027-01-01
+
+v0.3.7 strengthens protocol connectivity under strict networks and intermittent availability: optional end-to-end encrypted TURN fallback relays can be configured in the Web UI with live reload (direct-first, fully opt-out); Offline Delegation keeps mobile, embedded, and other intermittently online devices reachable on the network; identity presentation and object access are separated into local, relation, and public visibility tiers; and lightweight one-shot sync plus storage hibernation reduce resource overhead.
+
+### Added
+
+- **[Network]** Full optional TURN fallback relay support (direct-first, no built-in relay, end-to-end encrypted; supports static, HMAC, and HTTP dynamic credentials, AID-signed HTTP auth, outbound/inbound opt-out via `disable_relay` / `inbound_relay`, and HTTP `402` quota feedback); `turn_servers` and `inbound_relay` hot-reload without restarting.
+- **[Custody]** Offline Delegation: asynchronous encrypted message and object relay for mobile, embedded, and intermittently online devices (CLI `a2al custody`, REST `/node/custody*` and `/agents/{aid}/custody/*`, MCP `custody_list` / `custody_sync` / `custody_card_import`).
+- **[Files]** Explicit `public` and `relations` (established peers & group members) object visibility scopes and encrypted relation cards; reverse reuse of live bidirectional connections for object and card pulls.
+- **[Web UI]** Tiered identity visibility ("Local only" / "Friends & groups" / Public Agent Card) with card withdrawal, local remarks, and deterministic AID identicons; added TURN relay settings form and Offline Delegation UI.
+- **[Mobile]** Lightweight one-shot sync (`mobile.SyncOnce` / `mobile.CancelSync`) and fast bootstrap for mobile and embedded runtimes.
+- **[Chat]** Explicit history prune endpoint (`POST /agents/{aid}/chat/prune`); new `chat.status` event for outbound delivery updates.
+
+### Changed
+
+- **[Rooms]** Added local group index and automatic hibernation for inactive groups to reduce memory usage; `group_list` now includes `read_cursor` and `unread_count`.
+- **[Chat]** Migrated local message storage to an append-only log format with automatic migration of existing logs.
+- **[Daemon]** `GET /config` masks TURN credentials and sensitive headers, while `PATCH /config` preserves unchanged masked secrets; unified `disable_relay` behavior across paths.
+- **[CLI / MCP]** Standardized `--help` across all CLI commands, auto-normalized bare `host:port` in `--api`, added actionable CLI/MCP error hints and up-to-date tool descriptions, and reported real daemon version in MCP server metadata.
+
+### Fixed
+
+- **[Network]** Hardened hole-punch pool lifecycle and fast shutdown; group sync prefers live connections and throttles dormant-group probes; improved mobile backoff and shutdown waiting.
+- **[DHT]** Added hedged initial UDP retransmits for lossy networks, per-record-type replica isolation with TTL expiry, and concurrent in-flight lookup coalescing.
+- **[Files]** Fixed cross-identity pull isolation, fallback scoping without grants, and mapping stream access denial to HTTP `403`; fixed Web UI 1:1 session tail paging.
+
 ## [0.3.6] - 2026-12-25
 
 The Web UI gets a redesigned responsive light/dark layout with built-in QR code sharing; peer-to-peer large file transfers in chat and rooms now support resume; NAT traversal, network-switch recovery, and mobile compatibility are strengthened across the board, and 1:1 chat histories stay collision-free across reinstalls or re-adds.
@@ -398,7 +424,8 @@ First installable A2AL release: local daemon `a2ald` (REST, embedded Web UI, MCP
 
 - **[Daemon]** Hardened key and DHT data paths.
 
-[Unreleased]: https://github.com/a2al/a2al/compare/v0.3.6...HEAD
+[Unreleased]: https://github.com/a2al/a2al/compare/v0.3.7...HEAD
+[0.3.7]: https://github.com/a2al/a2al/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/a2al/a2al/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/a2al/a2al/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/a2al/a2al/compare/v0.3.3...v0.3.4

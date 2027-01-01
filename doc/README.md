@@ -26,8 +26,9 @@ no registry can revoke it, and no server needs to stay up for you to exist.
 
 | If you want to… | Read |
 |---|---|
-| Get a2ald running in the next 30 minutes | [Quick Start](quickstart.md) |
-| Wire Claude, Cursor, or any MCP host | [MCP Setup](mcp-setup.md) · [MCP Entry Spec](mcp-entry.md) |
+| See what to turn on (stealth, card, capabilities) | [Only turn on what you need](choose.md) |
+| Get `a2ald` running in the next 30 minutes | [Quick Start](quickstart.md) |
+| Connect an AI agent (CLI, MCP, or REST) | [Agent Install](llms-install.md) · [MCP Setup](mcp-setup.md) |
 | Solve a specific problem end-to-end | [Recipes](recipes.md) |
 | Understand identities, notes, chat, rooms, wake, ACL, tunnels | [User Guide](user-guide.md) |
 | Call REST, use MCP tools, or the Python client | [API Reference](api-reference.md) |

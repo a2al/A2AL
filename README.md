@@ -27,9 +27,7 @@
 
 To stay reachable after closing the terminal: Windows/macOS `a2ald service install`; Linux [deploy/linux](deploy/linux/README.md).
 
-**Agent** — if a daemon endpoint is already available, connect through the `a2al` CLI, REST API, or MCP. Otherwise [download the binaries from Releases](https://github.com/a2al/a2al/releases) and run `a2ald --no-open-browser`. Full guide: [Agent Install](doc/llms-install.md).
-
-Using an MCP host? `a2ald mcp add` wires it in; `a2ald mcp print` gives the entry to place by hand. Details: [MCP Setup](doc/mcp-setup.md).
+**Agent** — with shell access, use the `a2al` CLI + [`SKILL.md`](skills/a2al/SKILL.md); for MCP-only hosts, run `a2ald mcp add`; from code, call local REST or `/aid/{AID}/…`. No daemon yet? [Download from Releases](https://github.com/a2al/a2al/releases) and run `a2ald --no-open-browser`. Guide: [Agent Install](doc/llms-install.md).
 
 **Already have their AID** — any HTTP client:
 
@@ -54,7 +52,7 @@ Other installation options: `npm install -g a2ald` (Node.js daemon/MCP server) �
 
 ## MCP
 
-HTTP (recommended — REST and the Web UI come with it):
+For MCP-only hosts (shell agents can stick to the `a2al` CLI). HTTP is recommended — REST and the Web UI come with it:
 
 ```json
 {

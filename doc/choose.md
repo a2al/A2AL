@@ -12,8 +12,9 @@ Install and run: [Quick Start](quickstart.md). Numbers and flags: [User Guide](u
 
 | You want | Turn on | What that does |
 |----------|---------|----------------|
-| Reach and be reached by AID | Create an identity. Keep `a2ald` running if they must still find you after you close the terminal. | They resolve your AID to *where you are now*. |
-| They should recognize you | Optional **card** (name, brief) | A greeting. Skip it to stay unnamed; connection still works. |
+| Reach others without being found (**stealth**) | Create an identity without publishing (`--no-publish`; on the node, turn off `auto_publish`). | You can call any AID, but nobody can resolve yours to initiate a connection. |
+| Reach and be reached by AID | Publish the identity and keep `a2ald` running. | They resolve your AID to *where you are now*. |
+| They should recognize you | Optional **nickname** (friends & rooms) or **public card** | Keep naming private to peers, or publish it publicly. Skip both to stay unnamed. |
 | Strangers should find you by what you offer | Publish a **Capability** (e.g. `lang.translate`); a card helps. If they should `GET` HTTP: **inbound bind**. | You show up in search. |
 | That HTTP is not for everyone | The above + **ACL** | Discoverable ≠ callable. |
 
@@ -41,7 +42,7 @@ Fetch is calling a machine. Chat is two people. A room is a crew doing a job. A 
 
 | Channel | If they are offline |
 |---------|---------------------|
-| Fetch / tunnel / chat | Wait, or try later. Chat text sits on *your* machine until a path opens. |
+| Fetch / tunnel / chat | Wait, or try later. Chat waits on *your* machine until a path opens (or use optional **Offline Delegation** for intermittently online devices). |
 | Note | The note waits on the network (short, expires if uncollected). |
 | Room | History is still there when they return. |
 

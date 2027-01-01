@@ -31,9 +31,10 @@ Wildcard `ListenAddr` / `QUICListenAddr` (`:4121`, `0.0.0.0:port`) bind **dual-s
 | `DisableUPnP` | Skip IGD mapping of the QUIC port (IPv4). |
 | `DisableIPv6` | Force IPv4-only sockets. |
 | `ICESignalURL` / `ICESignalURLs` | ICE WebSocket hubs. Non-empty `ICESignalURLs` wins; first URL is also `EndpointPayload.Signal`. |
-| `ICESTUNURLs` | `stun:` URIs. Empty: public STUN if no TURN. |
+| `ICESTUNURLs` | `stun:` URIs. Empty: public STUN fallback whenever no STUN URI is configured. |
 | `ICETURNURLs` | Legacy `turn:` with embedded credentials. Prefer `TURNServers`. |
-| `TURNServers` | External TURN: `URL`, `Username`, `Credential`, `CredentialType` (`static` / `hmac` / `rest_api`). Credentials are per ICE session, never published. |
+| `TURNServers` | External TURN (`URL`/`URLs`, `Username`, `Credential`, `CredentialType`: `static` / `hmac` / `http` [alias `rest_api`], `CredentialURL`, `Method`, `Headers`, `Body`, `TTLSeconds`, `SignAID`). Credentials stay local, never published. |
+| `InboundRelay` | Inbound data-plane relay policy: `""`/`"accept"` (default, caller-pays), `"provide"` (callee-pays), or `"reject"` (direct-only inbound). |
 | `ICEPublishTurns` | Deprecated. New nodes do not write `turns[]` on the DHT. |
 | `DisableRelay` | If true, omit TURN relay candidates by default. Per-call: `DialOptions.DisableRelay`. Default false (relay allowed when TURN is configured). |
 | `ICENetworkTypes` | ICE networks; default UDP4+UDP6. |
@@ -56,7 +57,8 @@ Wildcard `ListenAddr` / `QUICListenAddr` (`:4121`, `0.0.0.0:port`) bind **dual-s
 | `PublishEndpoint` / `PublishEndpointForAgent` | Sign and STORE a multi-candidate `quic://` payload (v4/v6, UPnP when enabled). |
 | `Resolve` | Iterative lookup → `*protocol.EndpointRecord`. |
 | `Connect` | QUIC to one UDP address + agent-route. |
-| `ConnectFromRecord` / `ConnectFromRecordFor` | Happy Eyeballs over record endpoints; ICE if direct fails and a signal URL is present. Returns `(conn, isRelayed, err)`. `ErrRelayRequired` when relay is configured but disabled and direct failed. |
+| `ConnectFromRecord` / `ConnectFromRecordFor` | Happy Eyeballs over record endpoints; ICE if direct fails and a signal URL is present. Returns `(conn, isRelayed, err)`. Returns `ErrRelayRequired` when relay was disabled and direct failed, or `ErrRelayQuotaExceeded` when all configured TURN gateways returned HTTP 402. |
+| `UpdateTURNConfig` | Atomically hot-reloads `TURNServers` and `InboundRelay` for subsequent ICE sessions. |
 | `Accept` | Inbound QUIC → `*AgentConn`. |
 | `QUICDialTargets` / `FirstQUICAddr` | Ordered UDP targets from a record. |
 | `BuildEndpointPayload` | Candidates only; no STORE. |

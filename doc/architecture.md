@@ -99,7 +99,7 @@ Endpoint payloads may list **IPv4 and IPv6** `quic://` URLs. New nodes do **not*
 
 Wildcard listen (`:4121`) is **dual-stack** by default (`udp` on `[::]`; Windows: paired sockets). Explicit `1.2.3.4:port` stays IPv4-only. Go `host.Config.DisableIPv6` forces IPv4 (not a TOML key).
 
-Dialers race candidate paths in parallel (direct UDP / Happy Eyeballs with IPv6 preferred when present, coordinated hole punching, and ICE via the embedded WebSocket hub when a signal URL is in the record). Optional **external TURN** (static / HMAC / REST credentials) supplies relay candidates. UPnP IGD mapping is IPv4. Mutual TLS verifies both peer identities on every connection, including delegation extension signatures, expiry, and delegated AID binding.
+Dialers race candidate paths in parallel (direct UDP / Happy Eyeballs with IPv6 preferred when present, coordinated hole punching, and ICE via the embedded WebSocket hub when a signal URL is in the record). Optional **external TURN** (`static` / `hmac` / `http` credentials; caller-pays by default, with `disable_relay` and `inbound_relay` opt-out controls) supplies fallback relay candidates only when direct paths fail. UPnP IGD mapping is IPv4. Mutual TLS 1.3 encrypts and verifies both peer identities end-to-end on every connection (including relayed paths), covering delegation extension signatures, expiry, and delegated AID binding.
 
 After TLS, stream 0 carries an **agent-route** frame so several AIDs can share one QUIC listener:
 

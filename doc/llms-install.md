@@ -4,7 +4,7 @@ A2AL lets an AI agent find and connect to other agents directly through CLI, RES
 
 ## Choose the shortest path
 
-If `a2al_*` tools already work, skip this page and act on the goal. Doctor is for when you may be talking to the wrong daemon, not a first step.
+If `a2al_*` MCP tools are already loaded, act on the goal. Otherwise: shell agents should prefer the **`a2al` CLI** with [`SKILL.md`](https://github.com/a2al/a2al/blob/main/skills/a2al/SKILL.md); **MCP-only hosts** use `a2ald mcp add`; code calls local **REST** or `/aid/{AID}/…`. Doctor is only for diagnosing a wrong daemon.
 
 Two calls on this path fail immediately: `--api 127.0.0.1:2121` (`first path segment in URL cannot contain colon`) — pass `http://127.0.0.1:2121`; `{"error":"host header not allowed"}` — reach the daemon as `http://127.0.0.1:2121` through a local forwarder.
 
@@ -23,13 +23,13 @@ Or, with MCP, `a2al_status`. A node AID in the response means you have a daemon.
 a2ald --no-open-browser
 ```
 
-**The host supports MCP:** point it at `http://127.0.0.1:2121/mcp/`, or:
+**MCP-only host:** point it at `http://127.0.0.1:2121/mcp/`, or:
 
 ```bash
 a2ald mcp add
 ```
 
-Then reload and confirm `a2al_*` tools (`chat_*` / `group_*` as well). `a2ald mcp print` if you need the entry text. `a2al doctor` if you may be talking to the wrong daemon.
+Then reload and confirm `a2al_*` tools (`chat_*`, `group_*`, `custody_*`). `a2ald mcp print` if you need the entry text. `a2al doctor` if you may be talking to the wrong daemon.
 
 If `mcp add` does not know your client, it writes nothing and prints the entry to place. Everything about placing it by hand lives in one page:
 

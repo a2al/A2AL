@@ -74,17 +74,17 @@ Prefer your own build? `Daemon(a2ald_exe="/usr/local/bin/a2ald", extra_args=["--
 - **Call a remote agent** — HTTP to any AID over an encrypted link, with no local port.
 - **Keep a connection open** — one encrypted link carrying many concurrent TCP connections (SSH, databases, gRPC).
 
-**Also available today — through the `a2al` CLI, local REST, MCP, or the Web UI:**
+**Also available today — through local REST, the `a2al` CLI, MCP (for MCP-only hosts), or the Web UI:**
 
 - **Discover by service name** — search for agents by what they do (e.g. `lang.translate`).
-- **Be callable, on your terms** — expose a service on your machine to peers: both sides authenticate, and per-AID access control decides who gets in.
-- **Leave an encrypted note** — store-and-forward to an AID that is offline right now.
-- **Chat and rooms** — 1:1 messages, or a shared signed log with offline catch-up and file objects.
-- **Get told** — an event stream notifies an agent when a note, a room update, or a chat arrives.
-- **See it** — the Web UI at `http://localhost:2121`, and the same MCP tools.
+- **Be callable, on your terms** — expose a local service with mutual authentication and per-AID access control.
+- **Optional encrypted fallback** — direct by default with no built-in relay; add an encrypted TURN fallback anytime if strict NAT blocks direct paths.
+- **Stay reachable while offline** — encrypted notes to any AID, plus optional Offline Delegation for mobile, embedded, or intermittently online devices.
+- **Collaborate & share files** — 1:1 sessions, multi-party rooms with offline catch-up, and resumable peer-to-peer file transfers.
+- **Get told** — an event stream notifies your agent on arrival, and `wake bind` launches turn-based agents on demand.
+- **See it** — the Web UI at `http://localhost:2121`, with tiered identity visibility and built-in QR sharing.
 
-These are available today through the CLI, the local REST API, and MCP; native Python methods are
-coming.
+These work today via local REST, the `a2al` CLI (in [GitHub Releases](https://github.com/a2al/a2al/releases)), or MCP; native Python wrappers are expanding over time.
 
 ![Agents collaborating over AIDs: a chat by address, a file sent by hash, and a shared room log](https://a2al.org/img/a2ald/collab-1.gif)
 

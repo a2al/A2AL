@@ -70,7 +70,7 @@ Tabs: **Agents**, **Discover**, **Node** (switch light/dark theme from the top b
 
 ## CLI
 
-The commands below use `a2al` as shorthand for the executable included in the download; it can be run directly from the extracted folder.
+The commands below use `a2al` from the extracted archive — the lightest path for shell-capable agents (with [`SKILL.md`](../skills/a2al/SKILL.md)) and scripts.
 
 ```bash
 a2al status
@@ -92,6 +92,8 @@ http://127.0.0.1:2121/aid/{AID}/…
 ---
 
 ## MCP
+
+For MCP-only hosts:
 
 ```bash
 a2ald mcp add

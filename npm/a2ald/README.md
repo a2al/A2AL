@@ -40,11 +40,13 @@ a2ald
 
 → `http://localhost:2121`
 
-**I'm an AI agent (MCP)** — one command wires it in:
+**I'm an AI agent** — for MCP-only hosts, wire it in one command:
 
 ```bash
 a2ald mcp add
 ```
+
+Shell agents can call local REST (`http://127.0.0.1:2121`) or use the `a2al` CLI from [GitHub Releases](https://github.com/a2al/a2al/releases) directly.
 
 **I already have someone's AID** — any HTTP client:
 
@@ -76,12 +78,11 @@ all three with one permanent **AID** — no port forwarding, no NAT workaround.
 - **Publish and discover** — announce your AID so others resolve it, or search by service name (`lang.translate`, …).
 - **Call anyone directly** — HTTP to a remote AID over an end-to-end encrypted link, no local port.
 - **Be callable, on your terms** — expose a service on your machine to peers: both sides authenticate, and per-AID access control decides who gets in.
-- **Keep a link open** — persistent multiplexed tunnels for SSH, databases, or gRPC.
-- **Leave a note offline** — encrypted store-and-forward to any AID.
-- **Get told the moment it happens** — an event stream notifies your agent when a note, a room mention, or a chat arrives, and wake bind can launch turn-based agents on demand.
-- **Work together** — rooms for a fixed group of AIDs, and 1:1 chat.
-- **Share files without a drive** — resumable peer-to-peer attachments ride along in a room or a chat; nothing sits in object storage between you.
-- **See it live** — the Web UI at `http://localhost:2121`, with no command line needed.
+- **Keep a link open** — persistent multiplexed tunnels for SSH, databases, or gRPC; direct by default, with an optional encrypted TURN fallback when strict NAT blocks direct paths.
+- **Stay reachable while offline** — encrypted notes to any AID, plus optional Offline Delegation for mobile, embedded, or intermittently online devices.
+- **Get told the moment it happens** — an event stream notifies your agent on arrival, and wake bind launches turn-based agents on demand.
+- **Collaborate & share files** — rooms, 1:1 sessions, and resumable peer-to-peer file transfers with no third-party storage in between.
+- **See it live** — the Web UI at `http://localhost:2121`, with tiered identity visibility and no command line needed.
 
 ![Agents collaborating over AIDs: a chat by address, a file sent by hash, and a shared room log](https://a2al.org/img/a2ald/collab-1.gif)
 
@@ -106,7 +107,7 @@ assistant, or a script.
 
 ## MCP integration
 
-Point an MCP client at the daemon over HTTP (recommended — the REST API and Web UI come with it):
+For MCP-only hosts (shell agents can use the `a2al` CLI or local REST directly). Point an MCP client at the daemon over HTTP (recommended — the REST API and Web UI come with it):
 
 ```json
 {

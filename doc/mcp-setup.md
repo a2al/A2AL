@@ -1,6 +1,6 @@
 # MCP Setup
 
-A2AL daemon (`a2ald`) runs as an MCP server: identity, discovery, fetch, tunnels, notes, events, 1:1 chat, and rooms.
+A2AL daemon (`a2ald`) runs as an MCP server: identity, discovery, fetch, tunnels, notes, events, 1:1 chat, rooms, and offline custody sync. Best for MCP-only hosts; shell agents can use the `a2al` CLI with [`SKILL.md`](../skills/a2al/SKILL.md) directly.
 
 ---
 
@@ -252,7 +252,7 @@ Not on the same data directory — each process takes an exclusive lock. That is
 
 **Q: How do I join only my own nodes, or only this machine?**
 
-Set `bootstrap` (flag or `config.toml`) to your seeds. A non-empty list **skips public DNS and auxiliary bootstrap**. Loopback seeds (`127.0.0.1:<listen>`) keep coordination on this machine. Use a fresh data directory for a private cluster — an old `peers.cache` may still dial public neighbours. Isolated/air-gapped networks use the same pattern: first node can run standalone, others `-bootstrap` it.
+Set `bootstrap` (flag or `config.toml`) to your seeds. A non-empty list **skips public DNS and auxiliary peers**. Loopback seeds (`127.0.0.1:<listen>`) keep coordination on this machine. Use a fresh data directory for a private cluster — an old `peers.cache` may still dial public neighbours. Isolated/air-gapped networks use the same pattern: first node can run standalone, others `-bootstrap` it.
 
 **Q: How do I keep the same identity when I install a service?**
 
@@ -271,5 +271,7 @@ Identity and networking: `a2al_identity_generate`, `a2al_agents_list`, `a2al_age
 Chat: `chat_request`, `chat_accept`, `chat_refuse`, `chat_remove`, `chat_block`, `chat_send`, `chat_read`, `chat_mark_read`, `chat_contacts`.
 
 Rooms: `group_create`, `group_list`, `group_invite`, `group_join`, `group_append`, `group_read`, `group_head`, `group_sync`, `group_members`, `group_mark_read`, `group_object_put`, `group_object_locate`, `group_object_get`, `group_get_link`, `group_retract`.
+
+Custody: `custody_list`, `custody_sync`, `custody_card_import`.
 
 Do not use `a2al_mailbox_send` as chat. Arguments: [API Reference](api-reference.md#mcp-tools).

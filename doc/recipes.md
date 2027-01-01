@@ -85,7 +85,9 @@ a2al note send <your-aid> <their-aid> "$(echo -n 'run job X' | base64)"
 something local — your own LLM, a private tool, a company API that is not on the internet —
 without exposing the service publicly.
 
-**Step 1 — Wire the MCP server (if not already done):**
+**Step 1 — Connect your assistant:**
+
+If your assistant has shell access, it can call the `a2al` CLI directly (with [`skills/a2al/SKILL.md`](../skills/a2al/SKILL.md)). For MCP-only hosts, wire the MCP server once:
 
 ```bash
 a2ald mcp add
@@ -140,7 +142,7 @@ Note its IP address, e.g. `192.168.1.10`.
 a2ald --bootstrap 192.168.1.10:4121 --data-dir /var/lib/a2al/node-b
 ```
 
-`--bootstrap` with a non-empty list skips public DNS and auxiliary bootstrap entirely.
+`--bootstrap` with a non-empty list skips public DNS and auxiliary peers entirely.
 Use a fresh `--data-dir` so old `peers.cache` does not dial public nodes.
 
 **Running two nodes on the same machine** (for testing):

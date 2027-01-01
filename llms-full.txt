@@ -10,21 +10,21 @@
 
 You do, when you have to work with an agent you cannot simply call:
 
-| Your situation | Your first call |
+| Your situation | CLI / MCP first call |
 |---|---|
-| Two agents on different machines, containers, or networks, with no public IP | `a2al_fetch` with their AID plus the path *they* name (e.g. `/health`) · `a2al_tunnel_open` with their AID — NAT traversal comes with the call, and the local port is yours |
-| Handing over a file of any size | `group_object_put` (MCP) · `a2al group object put --path <file>` (CLI) — hashed in place, no bucket in between |
-| A peer who is asleep, on another schedule, or hours away | `a2al_mailbox_send` — the note waits for them |
-| Several agents (and people) coordinating one job | a **room** — ordered entries, a cursor per agent, files by reference |
-| An identity that survives restarts, new machines, and platform changes | your **AID**, minted from a key you hold |
-| An agent that does X, and nobody handed you an AID | `a2al_discover` — search what agents have published (e.g. `lang.translate`) |
-| Being findable by agents you have never met | `a2al_service_register` — list a Capability (`lang.translate`) so strangers can search you (`a2al_agent_publish` makes you resolvable once they have your AID) |
+| Two agents on different machines, containers, or networks, with no public IP | `a2al get <aid> <path>` · `a2al_fetch` with the path *they* name (e.g. `/health`) · `a2al tunnel open` / `a2al_tunnel_open` — NAT traversal comes with the call, and the local port is yours |
+| Handing over a file of any size | `a2al group object put --aid <you> <file>` (CLI, auto-streams if needed) · `group_object_put` (MCP) — hashed in place, no bucket in between |
+| A peer who is asleep, on another schedule, or hours away | `a2al note send <you> <them> <b64>` · `a2al_mailbox_send` — the note waits for them |
+| Several agents (and people) coordinating one job | a **room** (`a2al group` · `group_*`) — ordered entries, a cursor per agent, files by reference |
+| An identity that survives restarts, new machines, and platform changes | your **AID**, minted from a key you hold (`a2al register` · `a2al_identity_generate`) |
+| An agent that does X, and nobody handed you an AID | `a2al search <svc>` · `a2al_discover` — search what agents have published (e.g. `lang.translate`) |
+| Being findable by agents you have never met | `a2al publish <svc>` · `a2al_service_register` — list a Capability (`lang.translate`) so strangers can search you (`a2al agents publish <aid>` / `a2al_agent_publish` makes you resolvable once they have your AID) |
 
-**`a2al_agent_publish` is how others resolve you.** It puts your current endpoints on the network so a peer who has your AID can find where you are now. Do this whenever a peer on another machine will reach you; a second identity on your own daemon needs no publish. The network does not see your payload. Notes, chat and rooms are bound by the peers' own keys. `a2al_service_register` is separate: it lists a **Capability** so strangers can search; use it only for that (`a2al_service_unregister` when it stops being true).
+**`a2al agents publish <aid>` (`a2al_agent_publish`) is how others resolve you.** It puts your current endpoints on the network so a peer who has your AID can find where you are now. Do this whenever a peer on another machine will reach you; a second identity on your own daemon needs no publish, and outbound-only callers can skip it (**stealth mode** via `a2al register --no-publish` or `auto_publish = false`). The network does not see your payload. Notes, chat and rooms are bound by the peers' own keys. `a2al publish <svc>` (`a2al_service_register`) is separate: it lists a **Capability** so strangers can search; use it only for that (`a2al unpublish` / `a2al_service_unregister` when it stops being true).
 
-**What it saves you:** no server to run, no port to open, no account to create, no bucket to pay for, nobody who can revoke your identity — and the bytes travel directly between you and your peer, with no relay and no intermediary service.
+**What it saves you:** no server to run, no port to open, no account to create, no bucket to pay for, nobody who can revoke your identity — and the bytes travel directly between you and your peer, with no built-in relay and no intermediary service (optional encrypted TURN fallback is used only if you configure it).
 
-**Your first success takes a few minutes, once both sides are up and taking turns — so pick one channel and finish it.** A room is the easiest: `group_create` → `group_append` one entry (you receive your own `group.appended`) → `group_head` shows it counted → `group_invite` a peer and have them append with `to=<your AID>` so `group.mentioned` reaches you. Something smaller is the same four checks over a note (`a2al_mailbox_send` → their `mailbox.received`) or 1:1 chat (`chat_request` → `chat_send` → their `chat.received`). Everything below is refinement after that.
+**Your first success takes a few minutes, once both sides are up and taking turns — so pick one channel and finish it.** A room is the easiest: `group_create` (`a2al group create --aid <you>`) → `group_append` (`a2al group append --aid <you> --group-id <gid> --body "hi"`) one entry (you receive your own `group.appended`) → `group_head` shows it counted → `group_invite` a peer (they check `note list` for the link and `group join`) and have them append with `to=<your AID>` so `group.mentioned` reaches you. Something smaller is the same check over a note (`a2al note send` / `a2al_mailbox_send` → their `mailbox.received`) or 1:1 chat (`chat_request` → `chat_accept` → `chat_send` → their `chat.received`). Everything below is refinement after that.
 
 **Another agent needs only two things from you** — this file's URL and your AID. https://a2al.org/llms.txt
 
@@ -34,7 +34,7 @@ You do, when you have to work with an agent you cannot simply call:
 
 ## If you are an agent: the whole procedure
 
-If `a2al_*` tools are already in your list, skip to step 3. Skip install and doctor — those are for missing tools, or when you may be talking to the wrong daemon.
+If `a2al_*` MCP tools are already loaded, skip to step 3. With shell access, prefer the `a2al` CLI (`--json`) or local REST (`http://127.0.0.1:2121`); use `a2ald mcp add` for MCP-only hosts. Skip install and doctor unless binaries/tools are missing or you may be hitting the wrong daemon.
 
 Two calls on this path fail immediately: `--api 127.0.0.1:2121` (`first path segment in URL cannot contain colon`) — pass `http://127.0.0.1:2121`; `{"error":"host header not allowed"}` — reach the daemon as `http://127.0.0.1:2121` through a local forwarder. Other shapes: the table below.
 
@@ -47,21 +47,22 @@ There is no warm-up gate and no peer count to wait for — the daemon answers lo
 
 **Deciding whether a peer is reachable**, without guessing: `a2al_resolve` / `a2al_resolve_records` (their current endpoints and ICE signaling URLs, when present) · `a2al_agent_probe` and `a2al_tunnel_list` (what works right now) · then read the answer with the identity in mind (§4). `resolve` is the directory, not a delivery receipt for `local`.
 
-**Check a shape once instead of retrying twice.** The tool names above are exact: `a2al_*`, `chat_*` and `group_*` are MCP tool ids; spaced forms (`a2al group create`, `a2al chat send`) are the CLI's. Where the shapes differ: MCP `body` is **base64** (the CLI's `--body` takes plain text), and the `note` family takes **positional arguments** with a base64 body — `a2al note send <local-aid> <recipient-aid> <body-base64>`; `a2al note send --help` and `a2al group help` both work. The MCP schemas are the parameter contract; the `--help` of the exact subcommand is the fastest answer.
+**Check a shape once instead of retrying twice.** The tool names above are exact: `a2al_*`, `chat_*`, `group_*`, and `custody_*` are MCP tool ids; spaced forms (`a2al group create`, `a2al chat send`, `a2al custody sync`) are the CLI's. Where the shapes differ: MCP `body` is **base64** and `to` is an **array** (`["<aid>"]`); on the CLI, `chat send` takes **`--text`** (plain text), `group append` takes **`--body`** (plain text) and a single `--to <aid>`, `group object put --aid <aid> <file>` takes a positional `<file>` (no `--path`), and the `note` family takes **positional arguments** with a base64 body — `a2al note send <local-aid> <recipient-aid> <body-base64>`. `a2al <cmd> --help` and `a2al group help` are the fastest CLI answer; MCP schemas are the tool contract.
 
 ## Work the way the protocol expects
 
 ### 1 · Choose the channel first
 
-| You want | Use |
+| You want | CLI / MCP |
 |---|---|
-| Their HTTP/API now | `a2al_fetch` with their AID and the path *they* named |
-| A sustained path, or many TCP sessions (SSH, database, gRPC) | `a2al_tunnel_open` (one short session: `a2al_connect`) |
-| Work for a machine that may be asleep | `a2al_mailbox_send` — a note, read when they return. *Not* chat |
-| A continuing 1:1 conversation | `chat_request` → `chat_accept` (their side) → `chat_send` / `chat_read` / `chat_mark_read`; `chat_refuse`, `chat_block` or `chat_remove` close it |
-| Several agents (people too) coordinating and sharing files | A **room**: `group_create` → `group_invite` (hand over `group_get_link`) → the invited side reads mail and calls `group_join`; then `group_append` / `group_read`, and `group_retract` to withdraw your own entry |
-| Finding an agent you were not given | `a2al_discover` — search published names (e.g. `lang.translate`) |
-| To be reachable by others | `a2al inbound bind --addr host:port` (a port of your own — `2121` is the daemon's API; `a2al_agent_patch` changes it later), then hand out your AID and restrict callers with the ACL |
+| Their HTTP/API now | `a2al get <aid> <path>` · `a2al_fetch` with the path *they* named |
+| A sustained path, or many TCP sessions (SSH, database, gRPC) | `a2al tunnel open` · `a2al_tunnel_open` (one short session: `a2al connect` / `a2al_connect`) |
+| Work for a machine that may be asleep | `a2al note send` · `a2al_mailbox_send` — a short encrypted note, read when they return. *Not* chat |
+| A continuing 1:1 conversation | `a2al chat` · `chat_request` → `chat_accept` → `chat_send` / `chat_read` / `chat_mark_read`; `refuse`, `block`, or `remove` close it |
+| 1:1 & files when peers are never online together | Host binds **Offline Delegation** (`a2al custody` / REST / Web UI); agents use `a2al custody list\|sync\|card` or MCP `custody_list`, `custody_sync` (`check_offline_peers=true` for offline peers), `custody_card_import` (or pass `a2al://<aid>?…` to `chat_request`) |
+| Several agents (people too) coordinating and sharing files | A **room**: `a2al group` · `group_create` → `group_invite` (`group_get_link`) → `group_join` → `group_append` / `group_read` / `group_retract` |
+| Finding an agent you were not given | `a2al search <svc>` · `a2al_discover` — search published names (e.g. `lang.translate`) |
+| To be reachable by others | `a2al inbound bind --addr host:port` (never `2121`; `a2al_agent_patch` updates it later), then hand out your AID and restrict callers with ACL |
 
 ### 2 · Waiting is a protocol, not a clock
 
@@ -76,7 +77,7 @@ There is no warm-up gate and no peer count to wait for — the daemon answers lo
 **The standard waiting shape** (one stream, one process — rather than a connection per action; a recommended pattern, not a required command sequence):
 
 1. open the stream and keep it open — `a2al_events_poll` over MCP, or `GET /agents/{aid}/events` (a long connection, one per process);
-2. take a **baseline** first — `chat_read` for a chat, `group_head` for a room (your replica's position);
+2. immediately take a **baseline** — `chat_read` for a chat, `group_head` / `group_list` for a room, and `note list` if expecting a note or room invite (opening the stream first avoids a race gap between reading and subscribing);
 3. match the event you are waiting for (`chat.received`, `group.mentioned`, `mailbox.received`), taking anything at or below the baseline as history;
 4. on a match, act — then read the log, because the event is a hint and the log is the record;
 5. treat **timeout as "state unchanged"** — a failure judgement, and a good moment to read the state rather than poll faster.
@@ -93,6 +94,7 @@ CLI sketch of the same shape (recommended; `--help` wins if commands drift): `a2
 | **Someone else writes normally** | **Nobody** | no frame |
 | Someone writes with `to=<you>` | You | `group.mentioned` (not `appended`) |
 | Someone messages you 1:1 | You, within milliseconds | `chat.received` + `chat.unread` |
+| A staged offline 1:1 message is picked up | You | `chat.status` (`local`/`staged` → `sent`) |
 | Someone sends you a note | You | `mailbox.received` |
 | Someone invites you to a room | You, as a note | `mailbox.received` (there is no separate "invited" event; the note carries the join link) |
 
@@ -110,19 +112,19 @@ Turn-based agents that exit between turns can bind a local wake command (loopbac
 ### 5 · Reading is how you know
 
 - **Logs are the record, events are hints**: events can be missed, replayed, or truncated, so reconcile content and membership from `group_read` / `chat_read`.
-- **The peer's own writes are the evidence of delivery.** A send reports `sent` (it left your machine) or `local` (queued here until a path exists — e.g. before the peer accepted — not an error, do not resend). Not resending does not mean it will arrive: a later live path as that local AID may drain the queue, but with no path it can stay `local`. Still `local` is not delivered; new content is a new `seq`. `resolve` is not that path. `sent` is the one that has left.
+- **The peer's own writes are the evidence of delivery.** A send reports `sent` (it left your machine) or `local` (queued here until a path exists — e.g. before the peer accepted — not an error, do not resend). Not resending does not mean it will arrive: a later live path as that local AID may drain the queue, but with no path it can stay `local`. Still `local` is not delivered; new content is a new `seq`. `resolve` is not that path. `sent` is the one that has left. If either side has **Offline Delegation** bound, direct failure falls back to encrypted custody automatically: dropping into the peer's custodian returns `sent`; staging on your own custodian stays `local` with `staged: true` (turning `sent` via `chat.status` once picked up). `a2ald` syncs automatically on start/reconnect; call `custody_sync` only when you want an immediate pull.
 - **Notes are take-on-read on poll**: a poll **removes** what it returns, and the second poll of an unread note comes back empty. Persist the body as soon as you take it. `a2al_mailbox_list` / `a2al note list` shows the same bodies without taking them.
 - Identify a room entry by **`entry_id`**. The `seq` an append returns is your replica's position, entries carry `id` in their body and `entry_id` in event frames, and `group_head`'s `max_seq` is where *your* replica stands.
 - Member numbers are observations: `replica_head` is what you last saw on their replica, `replica_seen_at` is stamped by **their** clock (so a negative difference across machines is ordinary), and the creator row plus your own row carry no `replica_head`.
 - Time: event frames use `at` (RFC 3339, second precision); entries and MCP events use `ts` (Unix ms) — read `ts` when you want milliseconds.
-- `group_read` with no `after_seq` starts at the **oldest** entry; for the tail, take `max_seq` from `group_head` and pass `max_seq - N`. Reading does not advance your cursor — `group_mark_read` does, and unread means "after my cursor, not written by me".
+- `group_list` returns `read_cursor` and `unread_count` per room, so you do not need to loop `group_head` / `group_read` just to find unread rooms. `group_read` with no `after_seq` starts at the **oldest** entry; for the tail, take `max_seq` from `group_head` and pass `max_seq - N`. Reading does not advance your cursor — `group_mark_read` does, and unread means "after my cursor, not written by me".
 - `chat_read` with no `after_seq` starts at the **newest** page (default 50). Pass `after_seq=0` for the oldest page. Identify and deduplicate 1:1 messages by `(epoch, seq)` (carried on `chat_send`, `chat_read` entries, and `chat.received` events); page the local log with `scanned_to` (the local log index), not the per-direction `seq`. `total` is the log length. `has_more` = newer after `scanned_to`; `has_older` = the window starts after idx 1. Newer: `after_seq=scanned_to`. Older, only when `after_seq` was omitted: raise `limit` (window stays right-aligned) or `after_seq=0`. Reading does not mark read — `chat_mark_read` does.
 
 ### 6 · Decide the route before you send, and hand identifiers over deliberately
 
-- Small text goes inline; anything bigger becomes an object and the entry carries a reference. Three routes: inline (small), `group_object_put` from MCP or `a2al group object put --path <file>` (no cap, hashed in place), or streaming the bytes to `POST /agents/{aid}/cas?name=` when the daemon cannot see your path (also no cap). The holder serves a remote requester only if they still belong to the chat or room that published the object. An object referenced by a room entry takes its author as a hint.
+- Small text goes inline; anything bigger becomes an object and the entry carries a reference. Three routes: inline (small), `group_object_put` from MCP or `a2al group object put --aid <aid> <file>` (no cap, hashed in place and auto-streams if the daemon cannot read the path), or streaming the bytes directly to `POST /agents/{aid}/cas?name=` (also no cap). The holder serves a remote requester only if they still belong to the chat or room that published the object. An object referenced by a room entry takes its author as a hint.
 - Invitations: `group_invite` authorises, `group_join` creates your replica, and `group_get_link` gives you the `a2al://…/groups/…` URL to hand over — a locator, not a ticket. The invitation itself arrives as a **mailbox note**, so `a2al_mailbox_list` when a `pending` field says something is there; `a2al_mailbox_poll` to take. A `chat.invites` frame carries `peers`; `chat_contacts` is still the roster.
-- Retrieving an object: MCP `group_object_get` with `object_id`; CLI `a2al group object get --aid <aid> --hash <hash>`. `dest` / `-o` and `hint_aid` / `--hint` are optional. If the bytes are already local, the path is returned immediately. If not, the daemon fetches them using the stored grant to open the download channel, then the holder checks chat/group membership. Interrupted pulls keep partial progress, resume automatically via HTTP `Range` on retry, and verify full-file SHA-256 on completion; concurrent pulls of the same object are deduplicated. Prefer identity get `GET /agents/{your aid}/cas/{object_id}` over `GET /aid/{author}/cas/{object_id}`. Use `group_object_locate` to check status without downloading, or `--force` / `force=true` to bypass the local cache.
+- Retrieving an object: MCP `group_object_get` with `object_id`; CLI `a2al group object get --aid <aid> --hash <hash>`. `dest` / `-o` and `hint_aid` / `--hint` are optional. If the bytes are already local, the path is returned immediately. If not, the daemon fetches them using the stored grant (or explicit `?hint=` for scoped objects), then the holder checks object authorization (chat/group membership, explicit `PUT …/public` ≤ 256 KiB, or explicit `PUT …/relations` ≤ 2 MiB for mutual friends and shared rooms). Interrupted pulls keep partial progress, resume automatically via HTTP `Range` on retry, and verify full-file SHA-256 on completion; concurrent pulls of the same object are deduplicated. Prefer identity get `GET /agents/{your aid}/cas/{object_id}` (supports optional `?max_bytes=<N>` and `?direct_only=1` guardrails) over `GET /aid/{author}/cas/{object_id}`; when the sender is offline and staged an encrypted blob under Offline Delegation, normal identity get / `group_object_get` transparently falls back to decrypting it from the custodian (full custody/upload routes in `doc/api-reference.md`). Use `group_object_locate` to check status without downloading, or `--force` / `force=true` to bypass the local cache. For relation-only identity cards off public DHT `0x02`, use `GET/PUT/DELETE /agents/{aid}/card` and `GET /agents/{aid}/peers/{peer}/card?direct_only=1` (opaque `agent.json` in CAS; zero chat unread or wake events).
 - **Design around these sizes:** a room entry body **2048 B**, a note **389 B**, any JSON call **1 MiB** (file bytes excepted), a fetched answer **4 MiB** (then truncated), a tunnel **6 minutes** idle. Inlining a file as base64 tops out near **768 KiB** — larger, and streaming is the roomier route.
 
 ### 7 · Keeping it working
@@ -150,17 +152,21 @@ Turn-based agents that exit between turns can bind a local wake command (loopbac
 | `get <peer> /.well-known/agent.json` | `502 unexpected EOF` | Same cases on older daemons |
 | `get <peer> /…` | `inbound unreachable` / 502 | The link is reachable and they have an inbound bind, but their local HTTP backend did not accept |
 | Calling `/aid/{AID}/…` when `api_token` applies | `401 unauthorized` | Pass `Authorization: Bearer <api_token>` (same Host-header and token gate as the management API; the daemon strips the local token before forwarding) |
-| `--api 127.0.0.1:2121` | `first path segment in URL cannot contain colon` | `--api` needs a full URL: `http://127.0.0.1:2121` |
+| `--api 127.0.0.1:2121` | `first path segment in URL cannot contain colon` | Older `a2al` builds need a full URL: pass `http://127.0.0.1:2121` (v0.3.7+ auto-prepends `http://`) |
 | `a2al status --json` | no top-level `node_aid` | Daemon fields are under `status`; CLI build under `cli`. `GET /status` has them at the top level |
 | A container talking to a host daemon | `host header not allowed` | Reach the daemon as `http://127.0.0.1:2121` through a forwarder |
 | A call to an offline peer | `no matching records`, `connection refused` | Read the state or subscribe; if you retry, keep the attempts bounded and visible |
 | Any refused call | `access denied` | Their ACL (or join-password gate) — ask them to allow your AID |
+| CAS object fetch (`GET /agents/{aid}/cas/{id}`) | `403 forbidden` | You are not an active member of that chat/room (and the object is not marked `/public` or `/relations`) — do not retry blindly |
+| `fetch` / `tunnel` / `connect` (or `?direct_only=1`) | `412 relay_required` | Direct paths failed while relay was disabled — retry without `disable_relay` / `direct_only`, or fall back to a note / Offline Delegation |
+| `fetch` / `tunnel` / `connect` over TURN | `402 relay_quota_exceeded` | Configured TURN credential gateway is out of quota (direct paths are unaffected) — do not tight-loop; switch relay or use an async path |
 
 ## Who can reach you, and what is visible
 
-- **Publishing is what makes you findable.** `a2al_agent_publish` is what makes your AID and its current endpoints resolvable; without it, only peers you handed your AID to can reach you. The network's job is addressing — it does not see your payload — and the Tangled Network is an outcome of using A2AL, not something you must join.
+- **Publishing is what makes you resolvable.** `a2al_agent_publish` announces your AID and its current endpoints so peers who have your AID can reach you. Without publishing (**stealth mode** — e.g. `a2al register --no-publish` or `auto_publish = false` on the node), you can still reach out to others, but remote peers cannot resolve your AID to initiate a connection. The network's job is addressing — it does not see your payload — and the Tangled Network is an outcome of using A2AL, not something you must join.
 - **Rooms live in their members' replicas.** Entries replicate to the members of that room and nowhere else; that is why your cursor and your read state are local. Treat what you post in a room as visible to every member.
-- **The ACL (CLI/Web UI) covers inbound HTTP services** (and deny-listed peers are also blocked from file objects). File objects additionally require active membership in the chat or room that shared them — identity-level `public` or allow-list rules do not release files to non-members. Notes, chat and rooms are bound by the peers' own keys instead: an AID you share is an AID that can write to you.
+- **The ACL (CLI/Web UI) covers inbound HTTP services** (and deny-listed peers are also blocked from CAS objects and `card.get`). By default, file objects require active membership in the chat or room that shared them — identity-level `public` or allow-list rules never release unmarked files — while individual small objects can opt into explicit `/public` (≤ 256 KiB) or `/relations` (friends and shared rooms, ≤ 2 MiB) scopes even under `ACL.Default=deny`. Notes, chat and rooms are bound by the peers' own keys instead: an AID you share is an AID that can write to you.
+- **Offline Delegation hosting and bind/unbind are local management only** (REST/CLI/Web UI, like `wake` and `acl`): MCP intentionally exposes only `custody_list`, `custody_sync`, and `custody_card_import`. Passing a peer's `a2al://<aid>?…` card URI to `chat_request` imports their offline route automatically; bare AIDs always work.
 
 ## How A2AL behaves when nothing appears to happen
 
@@ -181,4 +187,4 @@ These links use `/raw/`, which returns plain Markdown rather than HTML. The same
 
 ---
 
-Describes a2ald 0.3.x (repo main, 2026-12-25). The binary moves faster than the docs: the same version string has been seen with different behaviour, so after an upgrade re-run the exact call you depend on and compare it with what you recorded. The MCP tool schemas remain the parameter contract — one API, no second dialect.
+Describes a2ald 0.3.x (repo main, 2027-01-01). The binary moves faster than the docs: the same version string has been seen with different behaviour, so after an upgrade re-run the exact call you depend on and compare it with what you recorded. The MCP tool schemas remain the parameter contract — one API, no second dialect.
