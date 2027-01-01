@@ -23,7 +23,7 @@ import (
 func (d *Daemon) registerChatMCPTools(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "chat_request",
-		Description: `Invite a peer AID to chat. First call lists them as waiting-to-accept. Calling again (including when already friends) resends the invite so a stale peer roster can catch up. If they already invited you, this accepts. Do not use a2al_mailbox_send for this.`,
+		Description: `Invite a peer AID to chat. peer accepts either a bare AID or a contact card URI (a2al://<aid>?ek=…&via=…), which imports their offline delegation route automatically. First call lists them as waiting-to-accept. Calling again (including when already friends) resends the invite so a stale peer roster can catch up. If they already invited you, this accepts. Do not use a2al_mailbox_send for this.`,
 	}, d.mcpChatRequest)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "chat_accept",
@@ -48,7 +48,7 @@ func (d *Daemon) registerChatMCPTools(s *mcp.Server) {
     POST /agents/{aid}/cas?name={filename}
     Content-Type: application/octet-stream
 
-then chat_send with object_id and name from that response. status is sent (left this machine) or local (queued here until a path exists — not an error, do not resend).`,
+then chat_send with object_id and name from that response. Optional stage_blob ("auto" default, or "never") controls whether offline file attachments may be staged encrypted under Offline Delegation. status is sent (left this machine) or local (queued here until a path exists — not an error, do not resend; staged=true means staged under Offline Delegation and transitions to sent via chat.status once picked up).`,
 	}, d.mcpChatSend)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "chat_read",
@@ -71,12 +71,13 @@ type mcpChatPeerArgs struct {
 }
 
 type mcpChatSendArgs struct {
-	AID      string `json:"aid"`
-	Peer     string `json:"peer"`
-	Text     string `json:"text,omitempty"`
-	Path     string `json:"path,omitempty"`
-	ObjectID string `json:"object_id,omitempty"`
-	Name     string `json:"name,omitempty"`
+	AID       string `json:"aid"`
+	Peer      string `json:"peer"`
+	Text      string `json:"text,omitempty"`
+	Path      string `json:"path,omitempty"`
+	ObjectID  string `json:"object_id,omitempty"`
+	Name      string `json:"name,omitempty"`
+	StageBlob string `json:"stage_blob,omitempty"`
 }
 
 type mcpChatReadArgs struct {
@@ -138,7 +139,7 @@ func (d *Daemon) mcpChatBlock(_ context.Context, _ *mcp.ServerSession, p *mcp.Ca
 
 func (d *Daemon) mcpChatSend(ctx context.Context, _ *mcp.ServerSession, p *mcp.CallToolParamsFor[mcpChatSendArgs]) (*mcp.CallToolResultFor[map[string]any], error) {
 	a := p.Arguments
-	out, err := d.execChatSend(ctx, a.AID, a.Peer, a.Text, a.Path, a.ObjectID, a.Name)
+	out, err := d.execChatSendOpts(ctx, a.AID, a.Peer, a.Text, a.Path, a.ObjectID, a.Name, a.StageBlob)
 	if err != nil {
 		return nil, err
 	}
@@ -184,8 +185,23 @@ func (d *Daemon) parseChatPair(aidStr, peerStr string) (local, peer a2al.Address
 	return local, peer, nil
 }
 
+func (d *Daemon) parseChatPairOrCard(aidStr, peerStr string) (local, peer a2al.Address, err error) {
+	local, err = d.resolveAgentAID(aidStr)
+	if err != nil {
+		return local, peer, err
+	}
+	card, err := d.importContactCard(local, peerStr)
+	if err != nil {
+		return local, peer, err
+	}
+	if local == card.AID {
+		return local, peer, chat.ErrSelf
+	}
+	return local, card.AID, nil
+}
+
 func (d *Daemon) execChatRequest(ctx context.Context, aidStr, peerStr, note string) (map[string]any, error) {
-	local, peer, err := d.parseChatPair(aidStr, peerStr)
+	local, peer, err := d.parseChatPairOrCard(aidStr, peerStr)
 	if err != nil {
 		return nil, err
 	}
@@ -206,6 +222,7 @@ func (d *Daemon) execChatRequest(ctx context.Context, aidStr, peerStr, note stri
 			return nil, err
 		}
 		d.enqueueChatWake(local, peer, false)
+		d.enqueueAsyncRoutesPush(local, peer)
 		d.noteChatInvites(local)
 		return map[string]any{"state": chat.StateMutual}, nil
 	}
@@ -231,6 +248,7 @@ func (d *Daemon) execChatRequest(ctx context.Context, aidStr, peerStr, note stri
 		return nil, err
 	}
 	e, _ := st.Get(peer)
+	d.enqueueAsyncRoutesPush(local, peer)
 	return map[string]any{"state": e.State}, nil
 }
 
@@ -271,6 +289,7 @@ func (d *Daemon) execChatAccept(ctx context.Context, aidStr, peerStr string) (ma
 		return nil, err
 	}
 	d.enqueueChatWake(local, peer, false)
+	d.enqueueAsyncRoutesPush(local, peer)
 	d.noteChatInvites(local)
 	return map[string]any{"state": chat.StateMutual}, nil
 }
@@ -324,6 +343,9 @@ func (d *Daemon) chatDropPeer(ctx context.Context, st *chat.Store, local, peer a
 	if err := st.Delete(peer); err != nil {
 		return err
 	}
+	if cs, err := d.custodyClientStore(local); err == nil {
+		_ = cs.DeletePeer(peer)
+	}
 	res, err := d.chatDeliver(ctx, local, peer, chat.KindRefuse, chat.EncodeEmpty(), true)
 	if err := signalingErr(res, err); err != nil {
 		d.noteChatInvites(local)
@@ -345,6 +367,9 @@ func (d *Daemon) execChatBlock(aidStr, peerStr string) (map[string]any, error) {
 	if err := st.Block(peer); err != nil {
 		return nil, err
 	}
+	if cs, err := d.custodyClientStore(local); err == nil {
+		_ = cs.DeletePeer(peer)
+	}
 	d.noteChatInvites(local)
 	return map[string]any{"state": chat.StateBlocked}, nil
 }
@@ -360,9 +385,20 @@ func chatAttachName(raw, fallback string) string {
 }
 
 func (d *Daemon) execChatSend(ctx context.Context, aidStr, peerStr, text, path, objectID, name string) (map[string]any, error) {
+	return d.execChatSendOpts(ctx, aidStr, peerStr, text, path, objectID, name, "auto")
+}
+
+func (d *Daemon) execChatSendOpts(ctx context.Context, aidStr, peerStr, text, path, objectID, name, stageBlob string) (map[string]any, error) {
 	local, peer, err := d.parseChatPair(aidStr, peerStr)
 	if err != nil {
 		return nil, err
+	}
+	stageBlob = strings.ToLower(strings.TrimSpace(stageBlob))
+	if stageBlob == "" {
+		stageBlob = "auto"
+	}
+	if stageBlob != "auto" && stageBlob != "never" {
+		return nil, errors.New("chat_send: stage_blob must be auto or never")
 	}
 	text = strings.TrimSpace(text)
 	path = strings.TrimSpace(path)
@@ -402,7 +438,7 @@ func (d *Daemon) execChatSend(ctx context.Context, aidStr, peerStr, text, path, 
 		}
 		p, size, ok := d.lookupLocalObject(local, id)
 		if !ok {
-			return nil, errors.New("chat_send: object_id is not mapped for this identity")
+			return nil, errors.New("chat_send: object_id is not mapped for this identity — register the file first with group_object_put or POST /agents/{aid}/cas")
 		}
 		rec.Kind = chat.KindFile
 		rec.Ref = id
@@ -418,27 +454,72 @@ func (d *Daemon) execChatSend(ctx context.Context, aidStr, peerStr, text, path, 
 	if err != nil {
 		return nil, err
 	}
+	var blobUploadTaskID string
 	if outRec.Kind == chat.KindFile {
 		d.noteObjectCabinet(local, outRec.Ref, cabinetChat, peer.String())
+		// When local AID has its own RouteCapBlob custodian, persist OutboundBlobRef
+		// before encoding chat.msg and start async upload immediately.
+		if stageBlob != "never" {
+			if stageRes, serr := d.stageObjectToCustodian(local, outRec.Ref, "", peer, 0, false); serr == nil {
+				blobUploadTaskID = stageRes.TaskID
+			}
+		}
 	}
 	status := chat.StatusLocal
+	staged := false
 	e, _ := st.Get(peer)
 	if e.State == chat.StateMutual {
-		body, err := chat.EncodeMsg(chat.MsgFromRec(outRec))
+		body, err := d.encodeChatMsg(local, peer, outRec)
 		if err != nil {
 			return nil, err
 		}
 		res, err := d.chatDeliver(ctx, local, peer, chat.KindMsg, body, false)
 		if err == nil && res.Code == protocol.EnvelopeOK {
 			_ = st.MarkSent(peer, outRec.Epoch, outRec.Seq)
+			if cs, cerr := d.custodyClientStore(local); cerr == nil {
+				_ = cs.ClearStagedForMsg(peer, outRec.Epoch, outRec.Seq)
+			}
 			status = chat.StatusSent
-		} else {
-			d.chatDing(ctx, local, peer)
+		} else if err != nil {
+			// Direct delivery failed with a transport/offline error (not an
+			// online business rejection such as EnvelopeDenied): attempt bearer
+			// blob staging, opportunistic peer custodian pickup, custody
+			// drop/stage, and offline chat.ding.
+			if outRec.Kind == chat.KindFile && blobUploadTaskID == "" && stageBlob != "never" {
+				if stageRes, serr := d.stageObjectToCustodian(local, outRec.Ref, "", peer, 0, true); serr == nil {
+					blobUploadTaskID = stageRes.TaskID
+					if reBody, rerr := d.encodeChatMsg(local, peer, outRec); rerr == nil {
+						body = reBody
+					}
+				}
+			}
+			// Direct delivery failed (peer confirmed offline): try blind custody
+			// fallback and opportunistically pick up any single-sided messages peer
+			// staged for us while we were offline.
+			d.enqueuePeerCustodyPickup(local, peer)
+			cRes, cErr := d.stageOrDropChatMsg(ctx, local, peer, outRec.Epoch, outRec.Seq, body)
+			switch {
+			case cErr == nil && cRes.Kind == custodyDropped:
+				_ = st.MarkSent(peer, outRec.Epoch, outRec.Seq)
+				status = chat.StatusSent
+			case cErr == nil && cRes.Kind == custodyStaged:
+				staged = true
+				d.chatDing(ctx, local, peer)
+			default:
+				d.chatDing(ctx, local, peer)
+			}
 		}
 	}
 	// local = queued on this machine (offline path); sent = left. Not a
 	// failure taxonomy and not a receipt — do not add reason fields here.
-	return map[string]any{"epoch": outRec.Epoch, "seq": outRec.Seq, "status": status}, nil
+	out := map[string]any{"epoch": outRec.Epoch, "seq": outRec.Seq, "status": status}
+	if staged {
+		out["staged"] = true
+	}
+	if blobUploadTaskID != "" {
+		out["blob_upload_task_id"] = blobUploadTaskID
+	}
+	return out, nil
 }
 
 func (d *Daemon) execChatRead(aidStr, peerStr string, after *uint64, limit int) (map[string]any, error) {
@@ -454,26 +535,31 @@ func (d *Daemon) execChatRead(aidStr, peerStr string, after *uint64, limit int) 
 		limit = chat.DefaultLimit
 	}
 	total := st.Len(peer)
-	start := uint64(0)
+	base := st.BaseIdx(peer)
+	start := base
 	if after != nil {
 		start = *after
-	} else if total > limit {
-		start = uint64(total - limit)
+	} else if uint64(total) > base+uint64(limit) {
+		start = uint64(total) - uint64(limit)
 	}
 	entries, scanned, more := st.Read(peer, start, limit)
 	items := make([]map[string]any, 0, len(entries))
 	for _, r := range entries {
 		items = append(items, d.recToMap(local, peer, r))
 	}
-	return map[string]any{
+	res := map[string]any{
 		"entries":      items,
 		"scanned_to":   scanned,
 		"has_more":     more,
-		"has_older":    start > 0,
+		"has_older":    start > base,
 		"total":        total,
 		"read_cursor":  st.ReadCursor(peer),
 		"unread_count": st.UnreadCount(peer),
-	}, nil
+	}
+	if base > 0 {
+		res["base_idx"] = base
+	}
+	return res, nil
 }
 
 func (d *Daemon) execChatMarkRead(aidStr, peerStr string, scannedTo uint64) (map[string]any, error) {
@@ -489,6 +575,28 @@ func (d *Daemon) execChatMarkRead(aidStr, peerStr string, scannedTo uint64) (map
 		return nil, err
 	}
 	return map[string]any{"read_cursor": st.ReadCursor(peer), "unread_count": st.UnreadCount(peer)}, nil
+}
+
+func (d *Daemon) execChatPrune(aidStr, peerStr string, beforeIdx uint64) (map[string]any, error) {
+	local, peer, err := d.parseChatPair(aidStr, peerStr)
+	if err != nil {
+		return nil, err
+	}
+	st, err := d.chatStore(local)
+	if err != nil {
+		return nil, err
+	}
+	res, err := st.PruneBefore(peer, beforeIdx)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"pruned":      res.Pruned,
+		"base_idx":    res.BaseIdx,
+		"total":       res.Total,
+		"remaining":   res.Remaining,
+		"kept_unsent": res.KeptUnsent,
+	}, nil
 }
 
 func (d *Daemon) execChatContacts(aidStr string) (map[string]any, error) {
@@ -553,6 +661,11 @@ func (d *Daemon) recToMap(local, peer a2al.Address, r chat.Rec) map[string]any {
 	}
 	if r.LegacyConflict {
 		m["legacy_conflict"] = true
+	}
+	if r.Dir == chat.DirOut && r.Status == chat.StatusLocal && d != nil && d.custody != nil {
+		if cs, err := d.custodyClientStore(local); err == nil && cs.IsStaged(peer, r.Epoch, r.Seq) {
+			m["staged"] = true
+		}
 	}
 	if r.Ref != ([32]byte{}) {
 		m["ref"] = hex.EncodeToString(r.Ref[:])

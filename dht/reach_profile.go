@@ -124,6 +124,43 @@ func (n *Node) publicStableDialAddr(id a2al.NodeID, v6 bool) net.Addr {
 	return nil
 }
 
+// sameFamilyAnchorDialAddr returns the best stable UDP anchor strictly on the
+// requested IP family (v4 or v6), without falling across families or back to
+// live/ephemeral ports.
+//
+// When checkHealth is true, the requested family must pass familyContactOK
+// before either a stored anchor or an advertised EndpointRecord address is
+// returned. When checkHealth is false (reserved for one-shot warm-path anchor
+// fallback immediately after a dead warm-port failure), the health gate is
+// bypassed once without altering global familyContactOK state.
+func (n *Node) sameFamilyAnchorDialAddr(id a2al.NodeID, v6 bool, checkHealth bool) net.Addr {
+	if checkHealth && !n.familyContactOK(id, v6) {
+		return nil
+	}
+	n.peerMu.Lock()
+	pa := n.peers[nodeIDKey(id)]
+	var anchor *net.UDPAddr
+	if pa != nil {
+		var fa *familyAddrs
+		if v6 {
+			fa = &pa.v6
+		} else {
+			fa = &pa.v4
+		}
+		if fa.anchor != nil && stableDialOK(fa.anchor, fa) {
+			anchor = fa.anchor
+		}
+	}
+	n.peerMu.Unlock()
+	if anchor != nil {
+		return anchor
+	}
+	if addr := n.advertisedStableAddr(id, v6); isRoutableUDP(addr) {
+		return addr
+	}
+	return nil
+}
+
 func (n *Node) hasVerifiedLiveAddr(id a2al.NodeID, addr *net.UDPAddr) bool {
 	if addr == nil {
 		return false

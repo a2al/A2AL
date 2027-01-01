@@ -94,6 +94,10 @@ func cmdGroup(c *Client, g globalOpts, args []string) {
 		groupHelp()
 		os.Exit(1)
 	}
+	if subcmdWantHelp(args) {
+		groupHelp()
+		return
+	}
 	sub := args[0]
 	rest := args[1:]
 	switch sub {

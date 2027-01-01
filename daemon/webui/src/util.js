@@ -1,4 +1,5 @@
 import { getAliases, setAliasInBook } from './address-book.js';
+import { displayNameOf, fallbackNameFor } from './identity-names.js';
 
 export function shortAid(aid) {
   if (!aid || aid.length < 14) return aid || '';
@@ -68,56 +69,40 @@ export function toggleAidExpand(el) {
   el.textContent = el.textContent === full ? shortAid(full) : full;
 }
 
-function aliasLangPrefix() {
-  const lang = localStorage.getItem('a2al_lang') || 'en';
-  if (lang === 'zh') return 'AI智能体 ';
-  if (lang === 'ja') return 'AIエージェント ';
-  return 'Agent ';
+/** Next locale-aware default alias (in-memory only; never written to address book). */
+export function nextUniqueDefaultAlias(aid = '') {
+  return fallbackNameFor(aid);
 }
 
-function usedAliasValuesLower(map) {
-  return new Set(Object.values(map).map((v) => String(v).toLowerCase()));
-}
-
-/** Next locale-aware default alias unique across all AIDs. */
-export function nextUniqueDefaultAlias() {
-  const used = usedAliasValuesLower(getAliases());
-  const prefix = aliasLangPrefix();
-  let n = 1;
-  while (used.has(`${prefix}${n}`.toLowerCase())) n++;
-  return `${prefix}${n}`;
-}
-
-/** Returns the stored alias for this AID, or '' if none set. */
+/** Returns the raw stored address-book alias for this AID, or '' if none set. */
 export function aliasOf(aid) {
   if (!aid) return '';
   return getAliases()[aid] || '';
 }
 
-/** Persist an alias for an AID on the connected node. */
+/** Persist (or delete when blank) a local alias for an AID on the connected node. */
 export function setAliasOf(aid, alias) {
   if (!aid) return;
   setAliasInBook(aid, alias);
 }
 
-/** Ensure aid has an alias; assign a globally unique default if missing. */
+/**
+ * Pure display-name lookup (no write side effect to address_book.json).
+ * Kept for backwards compatibility with callers expecting a non-empty label.
+ */
 export function ensureAlias(aid) {
   if (!aid) return '';
-  const existing = aliasOf(aid);
-  if (existing) return existing;
-  const alias = nextUniqueDefaultAlias();
-  setAliasOf(aid, alias);
-  return alias;
+  return displayNameOf(aid);
 }
 
-/** @deprecated Use nextUniqueDefaultAlias() or ensureAlias(aid). */
+/** @deprecated Use nextUniqueDefaultAlias() or displayNameOf(aid). */
 export function generateDefaultAlias() {
   return nextUniqueDefaultAlias();
 }
 
-/** For dropdown labels: "Alias (shortAid)" when alias set, else shortAid. */
+/** For dropdown labels: "DisplayName (shortAid)". */
 export function labelAid(aid) {
-  const a = aliasOf(aid);
+  const a = displayNameOf(aid);
   return a ? `${a} (${shortAid(aid)})` : shortAid(aid);
 }
 

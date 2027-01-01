@@ -24,7 +24,7 @@ import (
 // The XorSet is uncapped (DHT distance semantics must not be distorted).
 const replicaV6OnlyDirectCap = nRep / 2 // 4 out of 8
 
-// Replication strategy parameters (节点行为策略 §2 and §3).
+// Replication strategy parameters.
 const (
 	nRep           = 8                // soft replication target N_rep
 	repHardCap     = routing.K        // hard cap = K = 16
@@ -51,6 +51,7 @@ const (
 type repKey struct {
 	storeKey  a2al.NodeID
 	publisher a2al.NodeID
+	recType   uint8
 }
 
 // repNodeEntry tracks one confirmed remote replica and its probe schedule.
@@ -64,10 +65,6 @@ type repNodeEntry struct {
 	nextProbeDelay time.Duration // current exponential back-off interval
 	probeDeferred  bool          // one-shot: recently-confirmed node already used its extra retry
 
-	// Phase 0 reserved fields — declared here so Phase 7 can start populating
-	// them without touching unrelated code. All three are zero/false until
-	// Phase 7 (ReplicationSet dual-set) is implemented; existing logic must
-	// not read or write these fields before that phase.
 	isPunched   bool // node was reached via ICE hole-punch, not direct UDP
 	inXorSet    bool // member of the XOR-distance-closest N_rep set
 	inDirectSet bool // member of the directly-reachable N_rep set
@@ -80,14 +77,17 @@ type repNodeEntry struct {
 
 // repSet tracks confirmed remote replicas for one (storeKey, publisher) pair.
 type repSet struct {
-	mu         sync.Mutex
-	storeKey   a2al.NodeID
-	rec        protocol.SignedRecord
-	nodes      map[string]*repNodeEntry // nodeIDKey(id) → entry
-	renewEpoch time.Time                // set to cycleStart after each renewBackground completes; active = confirmedAt.After(renewEpoch)
+	mu          sync.Mutex
+	storeKey    a2al.NodeID
+	rec         protocol.SignedRecord
+	nodes       map[string]*repNodeEntry // nodeIDKey(id) → entry
+	renewEpoch  time.Time                // set to cycleStart after each renewBackground completes; active = confirmedAt.After(renewEpoch)
+	renewDirty  bool                     // newer rec arrived while renewBackground was running
+	replRunning bool                     // single-flight guard for processReplTask
+	replDirty   bool                     // another refill/update arrived while processReplTask was running
 }
 
-// replTask is a work item for the replication maintainer (过程二).
+// replTask is a work item for the replication maintainer.
 // A zero rec (empty Address) signals a refill-only task: use the record
 // already stored in the repSet.  A non-zero rec updates the stored record first.
 type replTask struct {
@@ -95,8 +95,8 @@ type replTask struct {
 	rec protocol.SignedRecord
 }
 
-// startReplicationWorkers launches 过程二 (replication maintainer) and
-// 过程三 (health probe) goroutines bound to n.ctx.
+// startReplicationWorkers launches the replication maintainer and health probe
+// goroutines bound to n.ctx.
 // Called from Start() under recvOnce.
 func (n *Node) startReplicationWorkers() {
 	n.wg.Add(2)
@@ -145,7 +145,14 @@ func (n *Node) RepSetSize(storeKey, publisher a2al.NodeID) int {
 //
 // Before the first renewal cycle completes, active == 0.
 func (n *Node) RepSetCounts(storeKey, publisher a2al.NodeID) (active, total int) {
-	rk := repKey{storeKey: storeKey, publisher: publisher}
+	return n.repSetCountsForKey(repKey{
+		storeKey:  storeKey,
+		publisher: publisher,
+		recType:   protocol.RecTypeEndpoint,
+	})
+}
+
+func (n *Node) repSetCountsForKey(rk repKey) (active, total int) {
 	n.repMu.RLock()
 	rs := n.repSets[rk]
 	n.repMu.RUnlock()
@@ -154,6 +161,9 @@ func (n *Node) RepSetCounts(storeKey, publisher a2al.NodeID) (active, total int)
 	}
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
+	if len(rs.rec.Address) == 0 || !recordTTLLive(rs.rec, time.Now()) {
+		return 0, 0
+	}
 	epoch := rs.renewEpoch
 	for _, e := range rs.nodes {
 		total++
@@ -162,6 +172,38 @@ func (n *Node) RepSetCounts(storeKey, publisher a2al.NodeID) (active, total int)
 		}
 	}
 	return active, total
+}
+
+// expireRepSetIfStale removes rk from repSets if rs is still registered and
+// its signed record TTL has elapsed. Returns true when rs is no longer active
+// (already removed/replaced or just expired). Lock order: n.repMu before rs.mu.
+func (n *Node) expireRepSetIfStale(rk repKey, rs *repSet, now time.Time) bool {
+	if rs == nil {
+		return true
+	}
+	n.repMu.Lock()
+	defer n.repMu.Unlock()
+	if n.repSets[rk] != rs {
+		return true
+	}
+	rs.mu.Lock()
+	expired := len(rs.rec.Address) > 0 && !recordTTLLive(rs.rec, now)
+	rs.mu.Unlock()
+	if !expired {
+		return false
+	}
+	delete(n.repSets, rk)
+	delete(n.renewInFlight, rk)
+	return true
+}
+
+// isCurrentRepSet reports whether rs is still the live repSet registered under
+// rk. Protects async workers against RemoveRepSetsForPublisher + recreate races.
+func (n *Node) isCurrentRepSet(rk repKey, rs *repSet) bool {
+	n.repMu.RLock()
+	cur := n.repSets[rk]
+	n.repMu.RUnlock()
+	return cur == rs
 }
 
 // RemoveRepSetsForPublisher removes all repSets whose publisher matches the
@@ -178,7 +220,7 @@ func (n *Node) RemoveRepSetsForPublisher(publisher a2al.NodeID) {
 	n.repMu.Unlock()
 }
 
-// ─── 过程二: Replication Maintainer ───────────────────────────────────────────
+// ─── Replication Maintainer ───────────────────────────────────────────────────
 
 // replMaintainer processes replication tasks from replCh.  Each task is
 // handled in a separate goroutine so slow StoreAt calls don't block the
@@ -197,14 +239,61 @@ func (n *Node) replMaintainer(ctx context.Context) {
 
 // processReplTask fills gaps in direct and punched replication tracks.
 func (n *Node) processReplTask(ctx context.Context, task replTask) {
-	rs := n.getOrCreateRepSet(task.rk)
-
-	if len(task.rec.Address) > 0 {
-		rs.mu.Lock()
-		rs.rec = task.rec
-		rs.mu.Unlock()
+	if len(task.rec.Address) > 0 && !recordTTLLive(task.rec, time.Now()) {
+		return
 	}
+	n.repMu.Lock()
+	rs := n.repSets[task.rk]
+	if rs == nil {
+		// Refill-only task for a removed repSet must not resurrect a zombie entry.
+		if len(task.rec.Address) == 0 {
+			n.repMu.Unlock()
+			return
+		}
+		rs = &repSet{
+			storeKey: task.rk.storeKey,
+			nodes:    make(map[string]*repNodeEntry),
+		}
+		n.repSets[task.rk] = rs
+	}
+	rs.mu.Lock()
+	if len(task.rec.Address) > 0 && (len(rs.rec.Address) == 0 || !protocol.RecordIsNewer(rs.rec, task.rec)) {
+		rs.rec = task.rec
+	}
+	if rs.replRunning {
+		rs.replDirty = true
+		rs.mu.Unlock()
+		n.repMu.Unlock()
+		return
+	}
+	rs.replRunning = true
+	rs.replDirty = false
+	rs.mu.Unlock()
+	n.repMu.Unlock()
 
+	for {
+		n.runReplTaskOnce(ctx, task.rk, rs)
+
+		n.repMu.Lock()
+		cur := n.repSets[task.rk]
+		rs.mu.Lock()
+		if cur != rs || !rs.replDirty || ctx.Err() != nil {
+			rs.replRunning = false
+			rs.replDirty = false
+			rs.mu.Unlock()
+			n.repMu.Unlock()
+			return
+		}
+		rs.replDirty = false
+		rs.mu.Unlock()
+		n.repMu.Unlock()
+	}
+}
+
+func (n *Node) runReplTaskOnce(ctx context.Context, rk repKey, rs *repSet) {
+	if !n.isCurrentRepSet(rk, rs) {
+		return
+	}
 	rs.mu.Lock()
 	rec := rs.rec
 	existing := make(map[string]struct{}, len(rs.nodes))
@@ -216,32 +305,46 @@ func (n *Node) processReplTask(ctx context.Context, task replTask) {
 	if len(rec.Address) == 0 {
 		return
 	}
+	if !recordTTLLive(rec, time.Now()) {
+		n.expireRepSetIfStale(rk, rs, time.Now())
+		return
+	}
 	directNeed, punchedNeed, active := repSetTrackNeeds(rs)
 	if active >= repHardCap || (directNeed <= 0 && punchedNeed <= 0) {
 		return
 	}
 
-	directPool := n.tabNearestHealthy(task.rk.storeKey, repHardCap)
+	directPool := n.tabNearestHealthy(rk.storeKey, repHardCap)
 	n.sortByFamilyPref(directPool)
-	xorPool := n.tabNearest(task.rk.storeKey, repHardCap)
+	xorPool := n.tabNearest(rk.storeKey, repHardCap)
 	// Proactively fetch endpoint records for NAT candidates that are not yet
 	// cached locally (same as in renewBackground).  Only worthwhile while the
 	// punched track still needs filling — when full the picker selects no NAT.
 	if punchedNeed > 0 {
 		n.prefetchNATEndpoints(ctx, xorPool)
 	}
-	direct, nat := n.pickGapFillPeers(task.rk.storeKey, rs, directPool, xorPool, existing)
-	if len(direct) > 0 {
-		n.storeAndRecord(ctx, direct, task.rk, rec, rs)
+	// Re-check TTL after prefetch (may have slept or taken up to 5 s).
+	rs.mu.Lock()
+	rec = rs.rec
+	rs.mu.Unlock()
+	if len(rec.Address) == 0 || !recordTTLLive(rec, time.Now()) {
+		n.expireRepSetIfStale(rk, rs, time.Now())
+		return
 	}
-	n.gapFillStoreNAT(ctx, task.rk, rec, rs, nat)
+	direct, nat := n.pickGapFillPeers(rk.storeKey, rs, directPool, xorPool, existing)
+	if len(direct) > 0 && n.isCurrentRepSet(rk, rs) {
+		n.storeAndRecord(ctx, direct, rk, rec, rs)
+	}
+	if n.isCurrentRepSet(rk, rs) {
+		n.gapFillStoreNAT(ctx, rk, rec, rs, nat)
+	}
 }
 
 // scheduleReplicate kicks off async replication for a record that was just
 // written to the local store.  Updates (or creates) the repSet, then spawns
 // renewBackground (FindNode + StoreAt to best reachable nodes).
 //
-// 防重入: if a renewBackground goroutine is already running for rk, the new
+// Re-entrancy guard: if a renewBackground goroutine is already running for rk, the new
 // call updates rs.rec in place (the running goroutine will pick up the latest
 // record) and returns immediately.  The caller's record is guaranteed to be
 // pushed on the next TTL/2 republish cycle if the current run completes first.
@@ -249,16 +352,25 @@ func (n *Node) scheduleReplicate(storeKey a2al.NodeID, rec protocol.SignedRecord
 	var pubAddr a2al.Address
 	copy(pubAddr[:], rec.Address)
 	publisher := a2al.NodeIDFromAddress(pubAddr)
-	rk := repKey{storeKey: storeKey, publisher: publisher}
-
-	rs := n.getOrCreateRepSet(rk)
-	rs.mu.Lock()
-	rs.rec = rec // always update: running goroutine re-reads rs.rec at start
-	rs.mu.Unlock()
+	rk := repKey{storeKey: storeKey, publisher: publisher, recType: rec.RecType}
 
 	n.repMu.Lock()
-	_, inFlight := n.renewInFlight[rk]
-	if inFlight {
+	rs := n.repSets[rk]
+	if rs == nil {
+		rs = &repSet{
+			storeKey: rk.storeKey,
+			nodes:    make(map[string]*repNodeEntry),
+		}
+		n.repSets[rk] = rs
+	}
+	rs.mu.Lock()
+	if len(rs.rec.Address) == 0 || !protocol.RecordIsNewer(rs.rec, rec) {
+		rs.rec = rec
+		rs.renewDirty = true
+	}
+	rs.mu.Unlock()
+
+	if _, inFlight := n.renewInFlight[rk]; inFlight {
 		n.repMu.Unlock()
 		return
 	}
@@ -266,17 +378,42 @@ func (n *Node) scheduleReplicate(storeKey a2al.NodeID, rec protocol.SignedRecord
 	n.repMu.Unlock()
 
 	go func() {
-		defer func() {
+		for {
 			n.repMu.Lock()
-			delete(n.renewInFlight, rk)
+			if n.ctx.Err() != nil || n.repSets[rk] != rs {
+				if n.repSets[rk] == rs {
+					delete(n.renewInFlight, rk)
+				}
+				n.repMu.Unlock()
+				return
+			}
+			rs.mu.Lock()
+			rs.renewDirty = false
+			rs.mu.Unlock()
 			n.repMu.Unlock()
-		}()
-		n.renewBackground(rk, rs)
+
+			n.renewBackground(rk, rs)
+
+			n.repMu.Lock()
+			if n.repSets[rk] != rs {
+				n.repMu.Unlock()
+				return
+			}
+			rs.mu.Lock()
+			dirty := rs.renewDirty
+			rs.mu.Unlock()
+			if !dirty || n.ctx.Err() != nil {
+				delete(n.renewInFlight, rk)
+				n.repMu.Unlock()
+				return
+			}
+			n.repMu.Unlock()
+		}
 	}()
 }
 
-// renewBackground is the async body shared by initial publication (过程一) and
-// TTL renewal (过程四).  It reads the latest record from rs, runs FindNode to
+// renewBackground is the async body shared by initial publication and TTL
+// renewal.  It reads the latest record from rs, runs FindNode to
 // refresh topology, renews existing replicas, and stores to closer new peers.
 //
 // Filtering strategy for newPeers (discovered by FindNode):
@@ -289,10 +426,10 @@ func (n *Node) scheduleReplicate(storeKey a2al.NodeID, rec protocol.SignedRecord
 //     unreachable peers).  Up to repHardCap total.
 //
 // Additional housekeeping:
-//   - Failed renewals get nextProbeAt = now so 过程三 detects failure within
-//     one tick (≤15 s) instead of waiting up to probeMaxDelay (10 min).
+//   - Failed renewals get nextProbeAt = now so the health probe detects failure
+//     within one tick (≤15 s) instead of waiting up to probeMaxDelay (10 min).
 //   - If repSet is still below N_rep after all attempts a refill task is
-//     queued to 过程二.
+//     queued to the replication maintainer.
 func (n *Node) renewBackground(rk repKey, rs *repSet) {
 	ctx := n.ctx
 	// Record the cycle start before any I/O.  renewEpoch is set to this value
@@ -305,6 +442,10 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 	rec := rs.rec
 	rs.mu.Unlock()
 	if len(rec.Address) == 0 {
+		return
+	}
+	if !recordTTLLive(rec, time.Now()) {
+		n.expireRepSetIfStale(rk, rs, time.Now())
 		return
 	}
 
@@ -328,10 +469,19 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 	// suspended (e.g. OS sleep/wake) or a new publication may have arrived
 	// while FindNode was in flight.  Using the freshest record here ensures
 	// we never push a stale or expired record to existing replicas.
+	// Clear renewDirty under the same lock: this pass is about to replicate
+	// the latest rec to all existing and gap-fill peers, so updates already
+	// absorbed before this point do not need a redundant follow-up pass. Any
+	// newer update arriving after unlock sets renewDirty again as usual.
 	rs.mu.Lock()
 	rec = rs.rec
+	rs.renewDirty = false
 	rs.mu.Unlock()
 	if len(rec.Address) == 0 {
+		return
+	}
+	if !recordTTLLive(rec, time.Now()) {
+		n.expireRepSetIfStale(rk, rs, time.Now())
 		return
 	}
 
@@ -341,15 +491,19 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 	existing := make(map[string]struct{}, len(rs.nodes))
 	// Snapshot confirmedAt so we can detect which renewals failed below.
 	preRenewConfirmed := make(map[string]time.Time, len(rs.nodes))
-	// Phase 6: collect bad repSet members for punch trigger after unlock.
+	// Collect bad repSet members for punch trigger after unlock.
 	var badRepNodes []a2al.NodeID
+	// skipped counts only healthy existing replicas deliberately skipped below
+	// because they already confirmed this exact rec.Seq in the current epoch.
+	// badSince grace skips are NOT counted here.
+	skipped := 0
 	for k, e := range rs.nodes {
 		existing[k] = struct{}{}
 		preRenewConfirmed[k] = e.confirmedAt
 		// For confirmed replicas (existing repSet members), skip renewal only
 		// when the repSet-level eviction grace window is active (badSince set
 		// by probeRepNode after repeated dedicated-probe failures).  The global
-		// PeerHealthBad flag is intentionally not checked here: it can be
+		// PeerHealthBad flag is not checked here: it can be
 		// raised by health probes whose failures do not indicate that the peer
 		// is unreachable for StoreAt, and it has no recovery path for existing
 		// replicas (renewal success is the only thing that clears failCount).
@@ -371,7 +525,7 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 			if time.Since(e.badSince) >= probeBadDelay {
 				e.nextProbeAt = now
 			}
-			badRepNodes = append(badRepNodes, e.nodeID) // Phase 6
+			badRepNodes = append(badRepNodes, e.nodeID)
 			continue
 		}
 		// Skip renewal RPC only when all three conditions hold:
@@ -382,7 +536,7 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 		//      fact-finding of each renewal pass.
 		//   3. node is probe-healthy (failCount == 0); a node with pending
 		//      probe failures needs a StoreAt to re-establish facts.
-		// confirmedAt is intentionally NOT updated here: it is a pure fact
+		// confirmedAt is NOT updated here: it is a pure fact
 		// field updated only by a successful StoreAt RPC.  Nodes removed from
 		// preRenewConfirmed are excluded from the post-renewal fast-probe check
 		// so they are not mistaken for renewal failures.
@@ -390,13 +544,14 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 			e.confirmedAt.After(rs.renewEpoch) &&
 			e.failCount == 0 {
 			delete(preRenewConfirmed, k)
+			skipped++
 			continue
 		}
 		existingIDs = append(existingIDs, e.nodeID)
 	}
 	rs.mu.Unlock()
 
-	// Phase 6 (过程二, High priority): trigger ICE punch for each bad repSet
+	// Replication maintainer (High priority): trigger ICE punch for each bad repSet
 	// member that has a signal URL.  These nodes are in the grace window and
 	// their record availability is directly at risk — punch is worth the cost.
 	// bypassBackoff=true: a node already in grace has confirmed UDP failure;
@@ -418,7 +573,7 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 		n.storeAndRecord(ctx, existingPeers, rk, rec, rs)
 
 		// For nodes whose renewal just failed (confirmedAt unchanged from the
-		// pre-renewal snapshot), set nextProbeAt = now so 过程三 detects the
+		// pre-renewal snapshot), set nextProbeAt = now so the health probe detects the
 		// failure within one tick (≤15 s) instead of waiting up to probeMaxDelay.
 		// Skipped nodes were removed from preRenewConfirmed above and will not
 		// appear here, so they are not mistaken for renewal failures.
@@ -462,19 +617,34 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 	// reflect this cycle's results.  Setting it here (after all storeAndRecord
 	// calls) ensures active is always a stable snapshot of a completed cycle,
 	// never a transient partial view mid-renewal.
+	//
+	// Same-Seq partial pass guard: when any healthy existing replica was
+	// skipped above because it already confirmed this exact rec.Seq in the
+	// current renewEpoch (skipped > 0), this pass is not a new renewal epoch
+	// (normal seq+1 renewals always have confirmedSeq != rec.Seq -> skipped==0).
+	// Advancing renewEpoch to cycleStart would drop every skipped healthy
+	// replica out of active and cause repSetTrackNeeds to trigger bogus gap-fill
+	// and NAT punches for the next 30 minutes.
 	rs.mu.Lock()
-	rs.renewEpoch = cycleStart
+	if skipped == 0 || rs.renewEpoch.IsZero() {
+		rs.renewEpoch = cycleStart
+	}
 	rs.mu.Unlock()
 
-	// If either track is still short, queue 过程二 refill (may surface candidates
+	// If either track is still short, queue a maintainer refill (may surface candidates
 	// from routing-table updates not yet visible to this renewBackground run).
+	// Skip if this repSet was removed/replaced while renewBackground was running.
+	if !n.isCurrentRepSet(rk, rs) {
+		return
+	}
 	directNeed, punchedNeed, _ := repSetTrackNeeds(rs)
 	if directNeed > 0 || punchedNeed > 0 {
 		n.enqueueReplication(rk, protocol.SignedRecord{})
 	}
-	active, finalSize := n.RepSetCounts(rk.storeKey, rk.publisher)
+	active, finalSize := n.repSetCountsForKey(rk)
 	n.log.Debug("replication status",
 		"key", fmt.Sprintf("%x", rk.storeKey[:4]),
+		"rec_type", fmt.Sprintf("0x%02x", rk.recType),
 		"active", active,
 		"replicas", finalSize,
 		"target", nRep,
@@ -493,7 +663,7 @@ func (n *Node) renewBackground(rk repKey, rs *repSet) {
 //     it from the repSet so gap-fill can find a willing replacement.
 //
 // Probe schedule (nextProbeDelay/nextProbeAt) is owned exclusively by
-// probeRepNode (过程三) so that the exponential back-off is not reset on
+// probeRepNode so that the exponential back-off is not reset on
 // every TTL renewal.
 func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk repKey, rec protocol.SignedRecord, rs *repSet) {
 	for i, ni := range peers {
@@ -531,6 +701,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 		if !ok {
 			continue
 		}
+		var planReason string
 		if n.learnedPathFirst.Load() {
 			// warm=true for confirmed repSet members: prefer verified live over anchor.
 			warm := n.repSetContains(rs, id)
@@ -538,14 +709,20 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 			// exists (see peerAddrs.preferred), so no separate v6-hint injection is
 			// needed here. addr carries the correct family from the health-aware lookup.
 			n.maybeWaitRepSetPunch(ctx, id, rs, addr)
-			if planAddr := n.outboundPlan(id, addr, warm).addr; planAddr != nil {
-				addr = planAddr
+			plan := n.outboundPlan(id, addr, warm)
+			planReason = plan.reason
+			if plan.addr != nil {
+				addr = plan.addr
 			}
 		}
 
+		usedAddr := addr
 		pctx, cancel := context.WithTimeout(ctx, queryPeerTimeout)
 		stored, _, meta, reason, err := n.storeAtForID(pctx, id, addr, rk.storeKey, rec)
 		cancel()
+		if err == nil {
+			usedAddr = successDialAddr(addr, meta)
+		}
 		if err != nil {
 			dial := meta.dialAddr
 			if dial == nil {
@@ -558,39 +735,48 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 				"err", err,
 			)
 			// Warm-path anchor fallback: when a verified-live or lastInbound
-			// path fails, retry once with the published anchor before giving up.
-			// Skipped when the warm path already fell through to anchor (same addr).
-			if meta.reason == "l1_warm_live" || meta.reason == "l1_warm_inbound" {
-				v6, _ := addrIsV6(addr)
-				if fallback := n.publicStableDialAddr(id, v6); fallback != nil && fallback.String() != addr.String() {
-					pctx2, cancel2 := context.WithTimeout(ctx, queryPeerTimeout)
-					stored, _, meta, reason, err = n.storeAtForID(pctx2, id, fallback, rk.storeKey, rec)
-					cancel2()
-					if err != nil {
-						fdial := meta.dialAddr
-						if fdial == nil {
-							fdial = fallback
+			// path fails on direct UDP, retry once with the same-family
+			// published anchor before giving up. Uses checkHealth=false for
+			// this one-shot retry because the dead warm-port failure just
+			// marked the family in health back-off; global familyContactOK
+			// semantics remain unchanged.
+			if !meta.viaQUIC && (planReason == "l1_warm_live" || planReason == "l1_warm_inbound") {
+				if v6, curOK := addrIsV6(addr); curOK {
+					if fallback := n.sameFamilyAnchorDialAddr(id, v6, false); fallback != nil && fallback.String() != addr.String() {
+						pctx2, cancel2 := context.WithTimeout(ctx, queryPeerTimeout)
+						stored, _, meta, reason, err = n.storeAtForID(pctx2, id, fallback, rk.storeKey, rec)
+						cancel2()
+						if err == nil {
+							usedAddr = successDialAddr(fallback, meta)
+						} else {
+							fdial := meta.dialAddr
+							if fdial == nil {
+								fdial = fallback
+							}
+							n.log.Debug("replication StoreAt failed (anchor fallback)",
+								"peer", fallback,
+								"path", deliverPathLabel(meta),
+								"dial", fdial,
+								"err", err,
+							)
 						}
-						n.log.Debug("replication StoreAt failed (anchor fallback)",
-							"peer", fallback,
-							"path", deliverPathLabel(meta),
-							"dial", fdial,
-							"err", err,
-						)
 					}
 				}
 			}
 			// Cross-family retry: if the current family (and its anchor fallback)
 			// both failed on direct UDP, try the other family's stable addr once.
-			// Skipped when the path was QUIC — Happy Eyeballs already tried both.
-			if !meta.viaQUIC {
+			// Skipped when the anchor fallback already succeeded or when the path
+			// was QUIC — Happy Eyeballs already tried both.
+			if err != nil && !meta.viaQUIC {
 				curV6, curOK := addrIsV6(addr)
 				if curOK {
-					if altAddr := n.publicStableDialAddr(id, !curV6); altAddr != nil && altAddr.String() != addr.String() {
+					if altAddr := n.sameFamilyAnchorDialAddr(id, !curV6, true); altAddr != nil && altAddr.String() != usedAddr.String() {
 						pctx3, cancel3 := context.WithTimeout(ctx, queryPeerTimeout)
 						stored, _, meta, reason, err = n.storeAtForID(pctx3, id, altAddr, rk.storeKey, rec)
 						cancel3()
-						if err != nil {
+						if err == nil {
+							usedAddr = successDialAddr(altAddr, meta)
+						} else {
 							n.log.Debug("replication StoreAt failed (alt-family fallback)",
 								"peer", altAddr,
 								"path", deliverPathLabel(meta),
@@ -612,7 +798,15 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 			//   Policy (or unknown) — the peer permanently refuses this key.
 			//     Remove from repSet so gap-fill can find a willing replacement.
 			if reason == protocol.StoreReasonRecordInvalid {
-				n.log.Debug("replication StoreAt rejected: record invalid, keeping in repSet", "peer", addr)
+				k := infoKey(ni)
+				rs.mu.Lock()
+				_, wasReplica := rs.nodes[k]
+				rs.mu.Unlock()
+				if wasReplica {
+					n.log.Debug("replication StoreAt rejected: record invalid, keeping in repSet", "peer", usedAddr)
+				} else {
+					n.log.Debug("replication StoreAt rejected: record invalid", "peer", usedAddr)
+				}
 				continue
 			}
 			k := infoKey(ni)
@@ -623,16 +817,16 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 			}
 			rs.mu.Unlock()
 			if wasReplica {
-				n.log.Debug("replication StoreAt rejected: removed from repSet", "peer", addr)
+				n.log.Debug("replication StoreAt rejected: removed from repSet", "peer", usedAddr)
 			} else {
-				n.log.Debug("replication StoreAt rejected", "peer", addr)
+				n.log.Debug("replication StoreAt rejected", "peer", usedAddr)
 			}
 			continue
 		}
-		n.log.Debug("replication StoreAt ok", "peer", addr)
+		n.log.Debug("replication StoreAt ok", "peer", usedAddr)
 
 		k := infoKey(ni)
-		// Phase 7: check whether this peer is currently in the routing table
+		// Check whether this peer is currently in the routing table
 		// as a punched entry so repSet membership can be classified correctly.
 		n.tabMu.RLock()
 		punched := n.table.IsPunched(id)
@@ -662,20 +856,19 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 				isV6Only:       v6Only,
 			}
 		}
-		// Phase 7: rebalance dual-set membership after each insertion/update.
+		// Rebalance dual-set membership after each insertion/update.
 		rebalanceRepSets(rs, rk.storeKey)
 		rs.mu.Unlock()
 
 		// Feed the confirmed-reachable peer back into the routing table.
 		// Every successful STORE is evidence of reachability; absorbing it here
 		// ensures the routing table reflects our actual communication outcomes
-		// (§4.4: every DHT interaction refreshes the routing table).
+		// (every DHT interaction refreshes the routing table).
 		//
 		// Only done for raw-UDP successes. When the STORE went via Mode B QUIC
 		// (meta.viaQUIC), addr is merely the pre-send hint — never actually
-		// dialled — so it is not valid UDP reachability evidence (same hazard
-		// M6 already guards against for inbound QUIC addresses in remember(),
-		// dht/inbound_learn.go). Fresh admission for QUIC-reached peers is
+		// dialled — so it is not valid UDP reachability evidence (same guard as
+		// for inbound QUIC addresses in remember(), dht/inbound_learn.go). Fresh admission for QUIC-reached peers is
 		// already handled by OnPunchComplete with a fully-populated NodeInfo
 		// (NodeID + Address + ICE-verified IP); StoreAt success over an
 		// existing Mode B connection needs no additional table write here.
@@ -689,7 +882,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 			// it silently poisons the bucket with an entry that fails wire
 			// validation the next time this node replies to a peer.
 			tabNI.Address = append([]byte(nil), meta.senderAddr[:]...)
-			if ua, ok := addr.(*net.UDPAddr); ok {
+			if ua, ok := usedAddr.(*net.UDPAddr); ok {
 				if ip4 := ua.IP.To4(); ip4 != nil {
 					tabNI.IP = append([]byte(nil), ip4...)
 				} else {
@@ -697,7 +890,7 @@ func (n *Node) storeAndRecord(ctx context.Context, peers []protocol.NodeInfo, rk
 				}
 				tabNI.Port = uint16(ua.Port)
 			}
-			n.tabAdd(tabNI, routing.EntryMeta{VerifiedAt: time.Now()}, addr)
+			n.tabAdd(tabNI, routing.EntryMeta{VerifiedAt: time.Now()}, usedAddr)
 		}
 	}
 }
@@ -883,9 +1076,6 @@ func (n *Node) gapFillStoreNAT(ctx context.Context, rk repKey, rec protocol.Sign
 	}
 }
 
-// rebalanceRepSets recomputes XOR-set and direct-set membership for every
-// entry in rs and removes nodes that belong to neither set (Phase 7).
-//
 // replicaFamilyWeight returns the preference weight for using id as a replica
 // holder.  Higher weight = preferred.
 //
@@ -893,12 +1083,10 @@ func (n *Node) gapFillStoreNAT(ctx context.Context, rk repKey, rec protocol.Sign
 //	2 = single-stack (v4-only or v6-only) — reachable by their own family
 //	1 = unknown / no solid evidence on either family — neutral
 //
-// Both single-stack variants are intentionally equal so that the health ordering
+// Both single-stack variants share the same weight so that the health ordering
 // established by tabNearestHealthy (Good→Unknown→Bad) is preserved within this
-// tier.  Separating them (v4>v6) caused sortByFamilyPref to promote Bad v4-only
-// nodes above Good v6-only nodes, blocking v6-only publishers from storing to
-// any reachable peer.  v6-only nodes are still limited in the DirectSet via
-// replicaV6OnlyDirectCap; that cap handles the v4-visibility concern.
+// tier. v6-only nodes are still capped in the DirectSet via
+// replicaV6OnlyDirectCap to maintain v4 visibility.
 func (n *Node) replicaFamilyWeight(id a2al.NodeID) int {
 	n.peerMu.Lock()
 	pa := n.peers[nodeIDKey(id)]
@@ -929,7 +1117,10 @@ func (n *Node) sortByFamilyPref(nodes []protocol.NodeInfo) {
 	})
 }
 
-// Semantics (§8.2 dual-set):
+// rebalanceRepSets recomputes XOR-set and direct-set membership for every
+// entry in rs and removes nodes that belong to neither set.
+//
+// Dual-set semantics:
 //
 //	XOR set   = top-nRep nodes by XOR distance (punched + direct)
 //	Direct set = top-nRep nodes by XOR distance among non-punched nodes only
@@ -972,7 +1163,7 @@ func rebalanceRepSets(rs *repSet, key a2al.NodeID) {
 	// Assign direct-set membership: top-nRep among non-punched entries only.
 	// v6-only peers are capped at replicaV6OnlyDirectCap to prevent the direct
 	// set from converging on addresses unreachable by v4-only consumers.
-	// The XorSet is intentionally uncapped (distance semantics must not be altered).
+	// The XorSet is uncapped so XOR distance semantics are preserved.
 	directCount := 0
 	v6OnlyCount := 0
 	for i := range all {
@@ -1026,11 +1217,11 @@ func repSetEnforceHardCap(rs *repSet, key a2al.NodeID) {
 	}
 }
 
-// ─── 过程三: Health Probe ──────────────────────────────────────────────────────
+// ─── Health Probe ─────────────────────────────────────────────────────────────
 
 // healthProbeLoop periodically PINGs each node in every repSet, advancing its
 // exponential back-off probe schedule.  Bad nodes are given a 30-min grace
-// window (probeBadDelay) before eviction; eviction triggers a refill via 过程二.
+// window (probeBadDelay) before eviction; eviction triggers a refill.
 func (n *Node) healthProbeLoop(ctx context.Context) {
 	defer n.wg.Done()
 	ticker := time.NewTicker(probeTickInterval)
@@ -1081,6 +1272,12 @@ func (n *Node) runHealthProbes(ctx context.Context) {
 			continue
 		}
 		rs.mu.Lock()
+		expired := len(rs.rec.Address) > 0 && !recordTTLLive(rs.rec, now)
+		if expired {
+			rs.mu.Unlock()
+			n.expireRepSetIfStale(rk, rs, now)
+			continue
+		}
 		var toProbe []*repNodeEntry
 		for _, e := range rs.nodes {
 			if n.replicaProbeDue(e, now) {
@@ -1216,17 +1413,17 @@ type repProbeExecOutcome struct {
 // probeCache deduplicates RPCs when the same nodeID is due in multiple repSets
 // during one heartbeat.
 //
-// State machine (Fix 2):
+// State machine:
 //
 //	Unknown/recovering:  failCount < badHealthThreshold → fast retry at probeInitDelay
 //	Newly bad:           failCount reaches threshold → set badSince, schedule retry at
-//	                     probeBadDelay (30 min), proactively signal 过程二 to find a
+//	                     probeBadDelay (30 min), proactively signal maintainer to find a
 //	                     replacement while the bad node has its grace window.
-//	Persistently bad:    badSince set AND probe fails again → evict, signal 过程二.
+//	Persistently bad:    badSince set AND probe fails again → evict, signal maintainer.
 //	Recovery:            any success clears failCount and badSince; back-off advances.
 //
-// Fix 7: rs.mu is always released before calling enqueueReplication to avoid
-// holding the lock while touching the channel.
+// rs.mu is always released before calling enqueueReplication to avoid holding
+// the lock while touching the channel.
 func (n *Node) probeRepNode(ctx context.Context, rk repKey, rs *repSet, e *repNodeEntry, probeCache map[string]repProbeExecOutcome) {
 	key := nodeIDKey(e.nodeID)
 	out, ok := probeCache[key]
@@ -1345,7 +1542,7 @@ func (n *Node) applyRepProbeOutcome(ctx context.Context, rk repKey, rs *repSet, 
 		// first "real" strike.  This dampens false evictions during the brief
 		// connectivity gap that follows a sleep/wake or network change event.
 		//
-		// The check is intentionally narrow: only nodes confirmed this cycle
+		// The check is narrow: only nodes confirmed this cycle
 		// benefit, and only once (probeDeferred). Stale entries that merely
 		// survived from earlier cycles do not. After the extra probeInitDelay
 		// the next failure enters the grace window.
@@ -1364,7 +1561,7 @@ func (n *Node) applyRepProbeOutcome(ctx context.Context, rk repKey, rs *repSet, 
 		n.log.Debug("replication probe: node bad, grace window started", "nodeID", e.nodeID)
 		// Proactively look for a replacement while waiting.
 		n.enqueueReplication(rk, protocol.SignedRecord{})
-		// Phase 6 (过程三, Low priority): UDP has confirmed unreachable; try ICE.
+		// Health probe (Low priority): UDP has confirmed unreachable; try ICE.
 		// bypassBackoff=true: grace entry means UDP has persistently failed;
 		// the punchMinBackoff anti-jitter gate (5 min) is not applicable here —
 		// the node's backoff is typically only ~60 s at the time of grace entry
@@ -1415,11 +1612,11 @@ func (n *Node) applyRepProbeOutcome(ctx context.Context, rk repKey, rs *repSet, 
 //     Entries are invalidated immediately when an endpoint record for the same
 //     nodeID is written to the local store via any path (LocalStorePut), so a
 //     node discovered through Resolve, Connect, or a push cannot remain
-//     suppressed even if it was previously neg-cached.
+//     suppressed even if it was neg-cached earlier.
 //     Note: jobs not dispatched due to the overall fctx timeout are NOT
 //     neg-cached — they were never attempted, so no inference can be drawn.
 //
-// On success FindRecords (P0 fix) writes results into the local store so that
+// On success FindRecords writes results into the local store so that
 // the immediately-following pickGapFillPeers call can find them.
 //
 // Concurrency is bounded to gapFillPunchBudget×2 goroutines.
@@ -1485,31 +1682,41 @@ func (n *Node) prefetchNATEndpoints(ctx context.Context, candidates []protocol.N
 			if err == nil {
 				return
 			}
+			// Parent context canceled/expired (e.g. node shutdown, not our local
+			// natEndpointFetchTimeout budget): do not record negative-cache state.
+			if ctx.Err() != nil {
+				return
+			}
 			key := nodeIDKey(nodeID)
 			writeNow := time.Now()
 
 			n.epPrefetchNegMu.Lock()
 			existing := n.epPrefetchNeg[key]
 
+			confirmedAbsent := errors.Is(err, ErrNoMatchingRecords) && q.NodesContacted() > 0
+			if !confirmedAbsent && !existing.retryAt.IsZero() && writeNow.Before(existing.retryAt) {
+				// Another sibling in the same concurrent wave already recorded an
+				// active suppression window (or an active confirmed-absent 30m
+				// window exists). Skip so concurrent fctx timeouts cannot stack
+				// failCount to cap or downgrade a confirmed-absent entry.
+				n.epPrefetchNegMu.Unlock()
+				return
+			}
+
 			var retryAt time.Time
 			var nextFailCount int
-			if errors.Is(err, ErrNoMatchingRecords) {
-				// Confirmed absent: the iterative query traversed the network and
-				// found no endpoint record.  Jump straight to the maximum suppression
-				// window; pin failCount at cap so any subsequent transient failure
-				// also stays at probeBadDelay without risking shift overflow.
+			if confirmedAbsent {
+				// Confirmed absent: the iterative query reached at least one live
+				// peer and found no endpoint record. Jump straight to the maximum
+				// suppression window (may upgrade an active transient entry).
 				retryAt = writeNow.Add(probeBadDelay)
 				nextFailCount = epPrefetchFailCountCap
 			} else {
-				// Transient failure (timeout, network error): exponential back-off
-				// starting at probeInitDelay, doubling each failure, capped at
-				// probeBadDelay.  After epPrefetchFailCountCap consecutive failures
-				// the interval reaches probeBadDelay and stays there — same
-				// long-term behaviour as before, but with faster recovery after a
-				// single network hiccup.
-				//
-				// failCount is read from the zero-value entry on first failure
-				// (nextFailCount = 0+1 = 1 → 60 s), which is intentional.
+				// Transient failure (fctx timeout, 0-responder silence, network
+				// error): exponential back-off starting at probeInitDelay, doubling
+				// each failure, capped at probeBadDelay. Preserves the 5 s prefetch
+				// budget against persistently slow keys while allowing a single
+				// hiccup to retry in ~60 s (or immediately on LocalStorePut/onStore).
 				nextFailCount = existing.failCount + 1
 				if nextFailCount > epPrefetchFailCountCap {
 					nextFailCount = epPrefetchFailCountCap

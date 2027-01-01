@@ -54,6 +54,7 @@ func (d *Daemon) routes() http.Handler {
 	mux.HandleFunc("POST /agents/{aid}/chat/block", d.withAgentMiddleware(d.handleChatBlock))
 	mux.HandleFunc("POST /agents/{aid}/chat/send", d.withAgentMiddleware(d.handleChatSend))
 	mux.HandleFunc("POST /agents/{aid}/chat/mark-read", d.withAgentMiddleware(d.handleChatMarkRead))
+	mux.HandleFunc("POST /agents/{aid}/chat/prune", d.withAgentMiddleware(d.handleChatPrune))
 	mux.HandleFunc("GET /agents/{aid}/probe", d.handleAgentsProbe)
 	mux.HandleFunc("PATCH /agents/{aid}", d.withAgentMiddleware(d.handleAgentsPatch))
 	mux.HandleFunc("POST /agents/{aid}/heartbeat", d.withAgentMiddleware(d.handleAgentHeartbeat))
@@ -99,6 +100,14 @@ func (d *Daemon) routes() http.Handler {
 	mux.HandleFunc("DELETE /agents/{aid}/wake/handle", d.withAgentMiddleware(d.handleWakeHandleDelete))
 	mux.HandleFunc("POST /agents/{aid}/cas", d.withAgentMiddleware(d.handleAgentCASUpload))
 	mux.HandleFunc("GET /agents/{aid}/cas/{object_id}", d.withAgentMiddleware(d.handleAgentCASGet))
+	mux.HandleFunc("PUT /agents/{aid}/cas/{object_id}/public", d.withAgentMiddleware(d.handleAgentCASPublicPut))
+	mux.HandleFunc("DELETE /agents/{aid}/cas/{object_id}/public", d.withAgentMiddleware(d.handleAgentCASPublicDelete))
+	mux.HandleFunc("PUT /agents/{aid}/cas/{object_id}/relations", d.withAgentMiddleware(d.handleAgentCASRelationsPut))
+	mux.HandleFunc("DELETE /agents/{aid}/cas/{object_id}/relations", d.withAgentMiddleware(d.handleAgentCASRelationsDelete))
+	mux.HandleFunc("GET /agents/{aid}/card", d.withAgentMiddleware(d.handleAgentCardGet))
+	mux.HandleFunc("PUT /agents/{aid}/card", d.withAgentMiddleware(d.handleAgentCardPut))
+	mux.HandleFunc("DELETE /agents/{aid}/card", d.withAgentMiddleware(d.handleAgentCardDelete))
+	mux.HandleFunc("GET /agents/{aid}/peers/{peer}/card", d.withAgentMiddleware(d.handleAgentPeerCardGet))
 	mux.HandleFunc("GET /events", d.handleGlobalEvents)
 	mux.HandleFunc("GET /update/status", d.handleUpdateStatus)
 	mux.HandleFunc("POST /update/apply", d.handleUpdateApply)
@@ -110,6 +119,7 @@ func (d *Daemon) routes() http.Handler {
 	mux.HandleFunc("DELETE /node/remote-admin/deny/{id}", d.handleRemoteAdminDenyDelete)
 	mux.HandleFunc("GET /node/address-book", d.handleAddressBookGet)
 	mux.HandleFunc("PUT /node/address-book", d.handleAddressBookPut)
+	d.registerCustodyRoutes(mux)
 
 	// Mount Web UI assets and the AID proxy outside withMiddleware:
 	// - Web UI HTML/JS/CSS contain no sensitive data; auth happens at the API call level.
@@ -144,12 +154,8 @@ func isDataPlaneRoute(r *http.Request) bool {
 //     is treated as a liveness signal, eliminating the need for explicit
 //     heartbeat calls in agents that already use other API endpoints.
 //
-// The hook point for per-agent auth is intentionally isolated here so that
-// future implementations only need to fill in step 1 without touching
-// individual handler functions. Filling it also gates what these routes may
-// disclose about an identity — including the pending-mail count on
-// GET /agents/{aid} — because the whole resource becomes unreachable to a
-// caller not authorised for that AID.
+// Per-agent authentication is isolated here so step 1 can gate all per-agent
+// routes — including GET /agents/{aid} — in one place.
 func (d *Daemon) withAgentMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		aid, err := a2al.ParseAddress(r.PathValue("aid"))
@@ -183,7 +189,7 @@ func (d *Daemon) withAgentMiddleware(next http.HandlerFunc) http.HandlerFunc {
 // authenticateRequest enforces the daemon's HTTP access policy:
 //   - No api_token configured  → open on loopback and remote.
 //   - api_token configured     → loopback callers bypass by default;
-//                                remote callers must present Bearer token.
+//     remote callers must present Bearer token.
 //   - require_local_token=true → loopback callers must also present token.
 //
 // Loopback access additionally enforces a Host-header check (400) to defeat
@@ -197,10 +203,14 @@ func (d *Daemon) authenticateRequest(w http.ResponseWriter, r *http.Request) (us
 		return false, false
 	}
 	isLocal := isLoopback(r) && (r.Host == "" || hostHeaderIsLoopback(r.Host))
-	needToken := d.cfg.APIToken != "" && (!isLocal || d.cfg.RequireLocalToken)
+	d.cfgMu.RLock()
+	apiToken := d.cfg.APIToken
+	reqLocal := d.cfg.RequireLocalToken
+	d.cfgMu.RUnlock()
+	needToken := apiToken != "" && (!isLocal || reqLocal)
 	if needToken {
 		got := r.Header.Get("Authorization")
-		want := "Bearer " + d.cfg.APIToken
+		want := "Bearer " + apiToken
 		if subtle.ConstantTimeCompare([]byte(got), []byte(want)) != 1 {
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 			return false, false
@@ -232,13 +242,8 @@ func (d *Daemon) withAuthOnly(next http.Handler) http.Handler {
 func (d *Daemon) withMiddleware(next http.Handler) http.Handler {
 	const maxRequestBody = 1 << 20 // 1 MiB
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The body cap and the JSON content-type rule below are control-plane
-		// guards: they keep a JSON endpoint from being used to make the daemon
-		// buffer arbitrary memory. Data-plane routes carry raw object bytes and
-		// stream them straight to disk, so neither guard applies — an object's
-		// size is bounded by the sandbox's disk, not by a limit meant for
-		// request JSON. Auth and the Host check stay on every route: there is
-		// still exactly one place that decides who may call the local API.
+		// Enforce body size and JSON content-type limits on control-plane routes;
+		// data-plane routes stream raw bytes to disk while keeping auth and Host checks.
 		streaming := isDataPlaneRoute(r)
 		if !streaming {
 			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBody)
@@ -332,10 +337,9 @@ func (d *Daemon) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
-	c := *d.cfg
-	if c.APIToken != "" {
-		c.APIToken = "***"
-	}
+	d.cfgMu.RLock()
+	c := maskConfigForRead(*d.cfg)
+	d.cfgMu.RUnlock()
 	writeJSON(w, c)
 }
 
@@ -354,6 +358,7 @@ type patchConfigReq struct {
 	AutoPublish      *bool                      `json:"auto_publish,omitempty"`
 	TURNServers      *[]config.TURNServerConfig `json:"turn_servers,omitempty"`
 	DisableRelay     *bool                      `json:"disable_relay,omitempty"`
+	InboundRelay     *string                    `json:"inbound_relay,omitempty"`
 }
 
 func (d *Daemon) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
@@ -362,7 +367,9 @@ func (d *Daemon) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"invalid json"}`, http.StatusBadRequest)
 		return
 	}
-	cfg := *d.cfg
+	d.cfgMu.Lock()
+	prev := cloneConfig(*d.cfg)
+	cfg := cloneConfig(*d.cfg)
 	prevAutoPublish := cfg.AutoPublish
 	restart := []string{}
 	if req.ListenAddr != nil {
@@ -374,7 +381,7 @@ func (d *Daemon) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		restart = append(restart, "quic_listen_addr")
 	}
 	if req.Bootstrap != nil {
-		cfg.Bootstrap = *req.Bootstrap
+		cfg.Bootstrap = cloneStringSlice(*req.Bootstrap)
 		restart = append(restart, "bootstrap")
 	}
 	if req.DisableUPnP != nil {
@@ -393,7 +400,7 @@ func (d *Daemon) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.APIAddr = *req.APIAddr
 		restart = append(restart, "api_addr")
 	}
-	if req.APIToken != nil {
+	if req.APIToken != nil && *req.APIToken != configSecretMask {
 		cfg.APIToken = *req.APIToken
 	}
 	if req.KeyDir != nil {
@@ -410,21 +417,89 @@ func (d *Daemon) handlePatchConfig(w http.ResponseWriter, r *http.Request) {
 		cfg.AutoPublish = *req.AutoPublish
 	}
 	if req.TURNServers != nil {
-		cfg.TURNServers = *req.TURNServers
-		restart = append(restart, "turn_servers")
+		restored, err := restoreTURNServerSecrets(*req.TURNServers, prev.TURNServers)
+		if err != nil {
+			d.cfgMu.Unlock()
+			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid config: " + err.Error()})
+			return
+		}
+		cfg.TURNServers = restored
 	}
 	if req.DisableRelay != nil {
 		cfg.DisableRelay = *req.DisableRelay
 	}
+	if req.InboundRelay != nil {
+		cfg.InboundRelay = *req.InboundRelay
+	}
 	if err := cfg.Validate(); err != nil {
+		d.cfgMu.Unlock()
 		http.Error(w, `{"error":"invalid config"}`, http.StatusBadRequest)
 		return
 	}
 	if err := config.Save(d.cfgPath, cfg); err != nil {
+		d.cfgMu.Unlock()
 		http.Error(w, `{"error":"save failed"}`, http.StatusInternalServerError)
 		return
 	}
-	*d.cfg = cfg
+	// Commit only patched fields onto d.cfg so concurrent readers of untouched
+	// startup fields (e.g. Bootstrap, FilesRoot, Wake) are not written needlessly.
+	if req.ListenAddr != nil {
+		d.cfg.ListenAddr = cfg.ListenAddr
+	}
+	if req.QUICListenAddr != nil {
+		d.cfg.QUICListenAddr = cfg.QUICListenAddr
+	}
+	if req.Bootstrap != nil {
+		d.cfg.Bootstrap = cloneStringSlice(cfg.Bootstrap)
+	}
+	if req.DisableUPnP != nil {
+		d.cfg.DisableUPnP = cfg.DisableUPnP
+	}
+	if req.FallbackHost != nil {
+		d.cfg.FallbackHost = cfg.FallbackHost
+	}
+	if req.MinObservedPeers != nil {
+		d.cfg.MinObservedPeers = cfg.MinObservedPeers
+	}
+	if req.APIAddr != nil {
+		d.cfg.APIAddr = cfg.APIAddr
+	}
+	if req.APIToken != nil && *req.APIToken != configSecretMask {
+		d.cfg.APIToken = cfg.APIToken
+	}
+	if req.KeyDir != nil {
+		d.cfg.KeyDir = cfg.KeyDir
+	}
+	if req.LogFormat != nil {
+		d.cfg.LogFormat = cfg.LogFormat
+	}
+	if req.LogLevel != nil {
+		d.cfg.LogLevel = cfg.LogLevel
+	}
+	if req.AutoPublish != nil {
+		d.cfg.AutoPublish = cfg.AutoPublish
+	}
+	if req.TURNServers != nil {
+		d.cfg.TURNServers = cloneTURNServerConfigs(cfg.TURNServers)
+	}
+	if req.DisableRelay != nil {
+		d.cfg.DisableRelay = cfg.DisableRelay
+	}
+	if req.InboundRelay != nil {
+		d.cfg.InboundRelay = cfg.InboundRelay
+	}
+	turnChanged := req.TURNServers != nil || req.InboundRelay != nil
+	d.cfgMu.Unlock()
+
+	if turnChanged && d.h != nil {
+		d.turnApplyMu.Lock()
+		d.cfgMu.RLock()
+		hotServers := toHostTURNServers(d.cfg.TURNServers)
+		hotInbound := host.InboundRelayMode(d.cfg.InboundRelay)
+		d.cfgMu.RUnlock()
+		d.h.UpdateTURNConfig(hotServers, hotInbound)
+		d.turnApplyMu.Unlock()
+	}
 	if req.AutoPublish != nil && *req.AutoPublish && !prevAutoPublish {
 		d.publishNodeNowAsync()
 	}
@@ -448,8 +523,9 @@ func (d *Daemon) handleConfigSchema(w http.ResponseWriter, _ *http.Request) {
     "log_level": {"type": "string"},
     "auto_publish": {"type": "boolean", "description": "Publish node AID to DHT on a schedule (default true)"},
     "signal_listen_addr": {"type": "string", "description": "TCP address for embedded ICE hub; empty=same port as listen_addr; off=disable"},
-    "turn_servers": {"type": "array", "items": {"type": "object", "properties": {"url": {"type": "string"}, "credential_type": {"type": "string", "enum": ["static","hmac","rest_api"]}, "username": {"type": "string"}, "credential": {"type": "string"}, "credential_url": {"type": "string"}}}},
-    "disable_relay": {"type": "boolean", "description": "Disable TURN relay for outbound connections by default (default false)"}
+    "turn_servers": {"type": "array", "items": {"type": "object", "properties": {"url": {"type": "string"}, "urls": {"type": "array", "items": {"type": "string"}}, "credential_type": {"type": "string", "enum": ["static","hmac","http","rest_api"]}, "username": {"type": "string"}, "credential": {"type": "string"}, "credential_url": {"type": "string"}, "method": {"type": "string", "enum": ["GET","POST"]}, "headers": {"type": "object", "additionalProperties": {"type": "string"}}, "body": {"type": "string"}, "ttl_seconds": {"type": "integer"}, "sign_aid": {"type": "boolean"}}}},
+    "disable_relay": {"type": "boolean", "description": "Disable TURN relay for outbound connections by default (default false)"},
+    "inbound_relay": {"type": "string", "enum": ["accept","provide","reject"], "description": "Inbound data-plane TURN relay policy (default accept)"}
   }
 }`
 	w.Header().Set("Content-Type", "application/json")
@@ -1114,7 +1190,7 @@ func (d *Daemon) pickLocalAgent(localAID string) (a2al.Address, error) {
 	if localAID != "" {
 		return a2al.ParseAddress(localAID)
 	}
-	// Outbound QUIC uses the host default identity (node); see CLI spec §1.4.
+	// Outbound QUIC defaults to the host node identity.
 	return d.nodeAddr, nil
 }
 
@@ -1134,6 +1210,8 @@ func (d *Daemon) handleConnect(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"listen failed"}`, http.StatusInternalServerError)
 		case errors.Is(err, host.ErrRelayRequired):
 			writeJSONStatus(w, http.StatusPreconditionFailed, map[string]string{"error": "relay_required"})
+		case errors.Is(err, host.ErrRelayQuotaExceeded):
+			writeJSONStatus(w, http.StatusPaymentRequired, map[string]string{"error": "relay_quota_exceeded"})
 		case errors.Is(err, errConnectQUIC):
 			http.Error(w, `{"error":"quic connect failed"}`, http.StatusBadGateway)
 		case errors.Is(err, protocol.ErrNoInbound):
@@ -1170,6 +1248,8 @@ func (d *Daemon) handleTunnelOpen(w http.ResponseWriter, r *http.Request) {
 			writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": "listen failed"})
 		case errors.Is(err, host.ErrRelayRequired):
 			writeJSONStatus(w, http.StatusPreconditionFailed, map[string]string{"error": "relay_required"})
+		case errors.Is(err, host.ErrRelayQuotaExceeded):
+			writeJSONStatus(w, http.StatusPaymentRequired, map[string]string{"error": "relay_quota_exceeded"})
 		case errors.Is(err, errConnectQUIC):
 			writeJSONStatus(w, http.StatusBadGateway, map[string]string{"error": "quic connect failed"})
 		default:

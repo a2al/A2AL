@@ -30,6 +30,21 @@ func (d *Daemon) notePathLive(local, remote a2al.Address) {
 	if d == nil {
 		return
 	}
+	d.observePathLive(remote)
+	go d.settlePath(local, remote)
+}
+
+// noteInboundPathLive handles a newly accepted bidirectional inbound Mode A
+// connection. It immediately settles pending debt over the live inbound stream
+// (0 outbound dials) and clears ErrNoEndpoint / generic connPool backoff, while
+// preserving peerObs.noAgent outbound backoff so a short-lived pull session
+// (e.g. mobile SyncOnce) does not re-trigger background outbound dial storms
+// after closing.
+func (d *Daemon) noteInboundPathLive(local, remote a2al.Address) {
+	if d == nil {
+		return
+	}
+	d.observeInboundPathLive(remote)
 	go d.settlePath(local, remote)
 }
 

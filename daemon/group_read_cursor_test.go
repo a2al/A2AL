@@ -18,9 +18,8 @@ import (
 // remembered, while read_cursor is a persisted bookmark that only the caller
 // advances.
 //
-// Reading must not advance the bookmark. The advance rate is the single knob a
-// consumer holds over how often it is notified (房间改进计划 §310-318), and an
-// auditor that reads the whole log without ever being interrupted depends on
+// Reading must not advance the bookmark: the advance rate controls how often
+// a consumer is notified, and an auditor reading the full log depends on
 // reading being free of side effects.
 func TestGroupReadDoesNotMoveReadCursor(t *testing.T) {
 	d := newTestDaemon(t)
@@ -99,5 +98,72 @@ func TestGroupReadDoesNotMoveReadCursor(t *testing.T) {
 	}
 	if got["read_cursor"].(uint64) != total {
 		t.Fatalf("read_cursor=%v, want the advanced value %d reported back", got["read_cursor"], total)
+	}
+}
+
+func TestGroupListReportsReadCursorAndUnreadCount(t *testing.T) {
+	d := newTestDaemon(t)
+	d.groups = newGroupManager(d.dataDir, d.log)
+
+	privA, aidA := testSyncIdentity(t)
+	privB, aidB := testSyncIdentity(t)
+
+	s, err := d.groups.Create(aidA, privA, "list-unread")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	// Invite peer B and append two entries authored by B so A has 2 unread entries.
+	inv, err := group.NewEntry(privA, aidA, s.Heads(), group.KindInvite, group.WithBody(group.EncodeMemberBody(aidB)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(inv, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{"from-b-1", "from-b-2"} {
+		e, err := group.NewEntry(privB, aidB, s.Heads(), "msg", group.WithBody([]byte(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Append(e, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	listOne := func(t *testing.T) map[string]any {
+		t.Helper()
+		res, err := d.mcpGroupList(context.Background(), nil,
+			&mcp.CallToolParamsFor[mcpGroupListArgs]{Arguments: mcpGroupListArgs{AID: aidA.String()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		groups := res.StructuredContent["groups"].([]map[string]any)
+		if len(groups) != 1 {
+			t.Fatalf("groups len=%d, want 1", len(groups))
+		}
+		return groups[0]
+	}
+
+	g := listOne(t)
+	if g["read_cursor"].(uint64) != 0 {
+		t.Fatalf("read_cursor=%v, want 0", g["read_cursor"])
+	}
+	if g["unread_count"].(uint64) != 2 {
+		t.Fatalf("unread_count=%v, want 2", g["unread_count"])
+	}
+
+	// Advance read cursor to head and confirm group_list reflects the updated state.
+	head := s.MaxSeq()
+	if _, err := s.AdvanceCursor(head); err != nil {
+		t.Fatal(err)
+	}
+	g = listOne(t)
+	if g["read_cursor"].(uint64) != head {
+		t.Fatalf("read_cursor=%v, want %d", g["read_cursor"], head)
+	}
+	if g["unread_count"].(uint64) != 0 {
+		t.Fatalf("unread_count=%v, want 0", g["unread_count"])
 	}
 }

@@ -16,22 +16,25 @@ import (
 // mockPunch is a test-only PunchTransport that records calls and returns
 // configurable responses.
 type mockPunch struct {
-	sendOK    bool  // what SendTo should return as ok
-	sendCalls int32 // atomic counter
+	sendOK     bool  // what SendTo should return as ok
+	sendCalls  int32 // atomic counter
 	punchCalls int32
 }
 
-func (m *mockPunch) SendTo(_ context.Context, _ a2al.NodeID, _ []byte) (bool, error) {
+func (m *mockPunch) SendTo(_ context.Context, _ a2al.NodeID, _ []byte) (bool, uint64, error) {
 	atomic.AddInt32(&m.sendCalls, 1)
-	return m.sendOK, nil
+	if m.sendOK {
+		return true, 1, nil
+	}
+	return false, 0, nil
 }
 
 func (m *mockPunch) Punch(_ a2al.NodeID, _ *protocol.EndpointRecord, _ int) {
 	atomic.AddInt32(&m.punchCalls, 1)
 }
 
-func (m *mockPunch) HasConn(_ a2al.NodeID) bool      { return false }
-func (m *mockPunch) InvalidateConn(_ a2al.NodeID)    {}
+func (m *mockPunch) HasConn(_ a2al.NodeID) bool             { return false }
+func (m *mockPunch) InvalidateConn(_ a2al.NodeID, _ uint64) {}
 
 // newTestNode builds a minimal DHT node wired to the given MemTransport, with
 // an optional PunchTransport.

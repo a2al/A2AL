@@ -74,6 +74,9 @@ var allExpectedTools = []string{
 	"chat_read",
 	"chat_mark_read",
 	"chat_contacts",
+	"custody_list",
+	"custody_sync",
+	"custody_card_import",
 	"a2al_events_poll",
 	"a2al_wake_handle",
 }

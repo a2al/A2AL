@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/a2al/a2al"
+	"github.com/a2al/a2al/internal/version"
 	"github.com/a2al/a2al/protocol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -45,7 +46,7 @@ Another machine: try resolve/fetch. If they are not reachable now and you can wa
 
 If the public network was intended and after about a minute nothing works, check connectivity. Local-only and private clusters are fine with no public neighbors; agents on this daemon still work.
 
-Publish (a2al_agent_publish) only if other machines must find this AID. Skip it for outbound-only or same-machine use. After publishing, keep a2ald running (records expire after it stops): a2ald service install -user.
+Publish (a2al_agent_publish) only if other machines must find this AID. Skip it for outbound-only (stealth mode) or same-machine use. After publishing, keep a2ald running (records expire after it stops): a2ald service install -user.
 
 MCP: HTTP at this daemon's api_addr (default http://127.0.0.1:2121/mcp/). Stdio (a2ald --mcp-stdio) proxies to a running daemon. A second node needs its own data directory and matching --api.
 
@@ -56,7 +57,7 @@ Incoming notes announce themselves — do not go looking when there is no hint:
   - Group invitations still arrive as ordinary mailbox notes (pending.mailbox). Chat invitations do not: they are pending.chat_invites, never mailbox_poll.
 
 Collaboration Groups (the group_* tools) — the parts you cannot infer from the tool names:
-  - group_list is local unread; use it when you need the Groups on this AID.
+  - group_list returns local rooms with read_cursor and unread_count; use it when you need the Groups on this AID instead of looping group_head.
   - group_read's after_seq is per call and not remembered; omit it and you get the oldest entries, not the newest. Page with scanned_to_seq. Reading does not mark read: call group_mark_read when you have dealt with what you read.
   - group_append commits to your log only. There are no delivery or read receipts — the only evidence that a peer acted is an entry that peer wrote.
   - group.unread fires once when unread goes 0 to positive; group.appended is your own write, never other people's.
@@ -68,10 +69,11 @@ One-to-one chat (the chat_* tools) is not mailbox and not a Group:
   - chat_send to someone not on the list returns not_friends — call chat_request first. If already friends, chat_request resends the invite to heal a stale peer roster. chat_remove drops a friend (both sides); chat_block keeps them blocked.
   - Invitations: pending.chat_invites / chat.invites / chat_contacts (in_pending). Unread: pending.chat_unread / chat.unread / chat_read, then chat_mark_read. chat.received is for an open thread, not the red-dot.
   - chat_read's after_seq is per call and not remembered. Omit it and you get the newest page (default 50), not the oldest. Pass after_seq=0 for the oldest page. Page forward with scanned_to (the log index), not the per-direction seq on an entry. has_more = newer after scanned_to; has_older = the window starts after idx 1. Newer: after_seq=scanned_to. Older, only when after_seq was omitted: raise limit (window stays right-aligned) or after_seq=0. Reading does not mark read.
+  - Optional Offline Delegation (custody_list, custody_sync, custody_card_import): a2ald syncs bound custodians automatically on start/reconnect; call custody_sync only for an immediate pull. Staged offline 1:1 messages stay status=local with staged=true until picked up (chat.status).
 `
 
 func buildMCPServer(d *Daemon) *mcp.Server {
-	s := mcp.NewServer(&mcp.Implementation{Name: "a2ald", Title: "A2AL Daemon", Version: "0.1"}, &mcp.ServerOptions{
+	s := mcp.NewServer(&mcp.Implementation{Name: "a2ald", Title: "A2AL Daemon", Version: version.Version}, &mcp.ServerOptions{
 		Instructions: mcpInstructions,
 	})
 
@@ -119,7 +121,7 @@ func buildMCPServer(d *Daemon) *mcp.Server {
 	}, d.mcpAgentPatch)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "a2al_agent_publish",
-		Description: "Announce an agent's current network address to the Tangled Network so other agents can discover and connect to it. The daemon auto-publishes on a schedule; call this to force an immediate refresh.",
+		Description: "Announce an agent's current network address so peers who already have its AID can connect. Skip publishing for stealth (outbound-only) agents. Independent of a2al_service_register, which lists searchable Capability tags. The daemon auto-publishes on a schedule once published; call this to force an immediate refresh.",
 	}, d.mcpAgentPublish)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "a2al_agent_heartbeat",
@@ -143,7 +145,7 @@ func buildMCPServer(d *Daemon) *mcp.Server {
 	}, d.mcpResolveRecords)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "a2al_resolve",
-		Description: "Look up a remote agent by its AID to get its current network endpoints and NAT type.",
+		Description: "Look up a remote agent by its AID to get its current DHT endpoints and NAT type. Directory lookup only — resolving endpoints does not prove the peer is currently reachable or serving HTTP (use a2al_fetch, a2al_connect, or chat/group to actually communicate).",
 	}, d.mcpResolve)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "a2al_connect",
@@ -192,13 +194,14 @@ func buildMCPServer(d *Daemon) *mcp.Server {
 
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "a2al_events_poll",
-		Description: `Return queued daemon events for a local agent since a given sequence number. The types are exactly: mailbox.received, group.appended (your own write), group.unread (edge-triggered, 0 to positive only), group.mentioned (one per entry naming you), chat.invites (count plus peers), chat.unread (edge-triggered per peer, 0 to positive), chat.received.
+		Description: `Return queued daemon events for a local agent since a given sequence number. The types are exactly: mailbox.received, group.appended (your own write), group.unread (edge-triggered, 0 to positive only), group.mentioned (one per entry naming you), chat.invites (count plus peers), chat.unread (edge-triggered per peer, 0 to positive), chat.received, chat.status (outbound delivery status update, e.g. local to sent).
 Use last_seq from each response as after_seq on the next call. If truncated is true the cursor is too old — reset after_seq to 0 and do a full resync. For real-time delivery use GET /agents/{aid}/events (omit last_event_id for live frames; pass last_event_id=N to replay from that id). On connect that stream may first send event: pending with no id — same {"<aid>":{"mailbox":N,...}} shape as a tool result; it is local inventory, not a log event. mailbox → a2al_mailbox_list; a2al_mailbox_poll to take. Other keys belong to the app that registered them.
 Events are droppable doorbells, not the record: an event you missed is not recoverable from here, so treat the Group log, the chat log, and the mailbox as the source of truth and use group_list / chat_contacts / a2al_mailbox_list to find out what you actually have.`,
 	}, d.mcpEventsPoll)
 
 	d.registerGroupMCPTools(s)
 	d.registerChatMCPTools(s)
+	d.registerCustodyMCPTools(s)
 	d.registerWakeMCPTools(s)
 
 	return s

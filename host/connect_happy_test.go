@@ -250,9 +250,9 @@ func TestFirstV4SrflxAddr(t *testing.T) {
 	}
 }
 
-// TestExpandSymmetricPunch_DualStack is a regression for P2 hazard 1:
-// when the remote srflx list contains both v4 and v6 (from TrustedUDPAll),
-// map iteration may put v6 first. expandSymmetricPunch must receive v4 base.
+// TestExpandSymmetricPunch_DualStack verifies that expandSymmetricPunch
+// receives the IPv4 base when the remote srflx list contains both v4 and v6
+// entries (from TrustedUDPAll) regardless of entry order.
 func TestExpandSymmetricPunch_DualStack(t *testing.T) {
 	v4 := "1.2.3.4:4121"
 	v6 := "[2408:8207::1]:4121"
@@ -822,8 +822,7 @@ func TestConnectRace_IsolatedDirectV4_SingleSocketNoMuxLeakAndSyncClose(t *testi
 	hb.quicTr = swapTr
 	hb.stunProber = newMuxSTUNProber(cntMux)
 	defer func() {
-		// Close mux BEFORE Transport.Close so muxQUICConn.ReadFrom unblocks
-		// (see doc-local/ICE与QUIC关闭原则.md).
+		// Close mux before Transport.Close so muxQUICConn.ReadFrom unblocks.
 		_ = cntMux.Close()
 		_ = swapTr.Close()
 		hb.quicTr = oldTr
@@ -870,7 +869,7 @@ func TestConnectRace_IsolatedDirectV4_SingleSocketNoMuxLeakAndSyncClose(t *testi
 	// 1. Race canceled after both staggered v4 targets start (400ms > 250ms stagger, < 2s ICE stagger).
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 400*time.Millisecond)
 	defer cancel1()
-	_, _, err = hb.connectRace(ctx1, cert, hb.Address(), ksA.addr, targets, er, false, "")
+	_, _, err = hb.connectRace(ctx1, cert, hb.Address(), ksA.addr, targets, er, DialOptions{}, "")
 	if err == nil {
 		t.Fatal("expected error when dialing silent sinks")
 	}
@@ -919,7 +918,7 @@ func TestConnectRace_IsolatedDirectV4_SingleSocketNoMuxLeakAndSyncClose(t *testi
 	}
 	ctx3, cancel3 := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	defer cancel3()
-	_, _, _ = hb.connectRace(ctx3, cert, hb.Address(), ksA.addr, targets[:1], er, false, "")
+	_, _, _ = hb.connectRace(ctx3, cert, hb.Address(), ksA.addr, targets[:1], er, DialOptions{}, "")
 	createdMu.Lock()
 	n3 := len(created)
 	createdMu.Unlock()

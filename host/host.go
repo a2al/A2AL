@@ -1,16 +1,16 @@
 // Copyright 2026 The A2AL Authors. All rights reserved.
 // SPDX-License-Identifier: MPL-2.0
 
-// Package host is the Phase 2 SDK: DHT + QUIC, nat-sense, multi-candidate endpoints (2b),
-// optional UPnP, Happy Eyeballs dial, Publish/Resolve/Connect/Accept.
+// Package host provides the node runtime SDK: DHT + QUIC, nat-sense,
+// multi-candidate endpoints, optional UPnP, Happy Eyeballs dial, and
+// Publish/Resolve/Connect/Accept.
 //
 // A Host manages the node-level resources (DHT, QUIC transport). One or more
 // agents (each identified by a unique Address) share the same QUIC listener
-// via TLS SNI routing (spec Phase 2a "mux" module).
+// via TLS SNI routing.
 //
 // When Config.QUICListenAddr is empty, DHT and QUIC share one UDP port via
-// UDPMux (spec target). When QUICListenAddr is set, QUIC uses a separate
-// socket — recommended until mux is hardened on all platforms.
+// UDPMux. When QUICListenAddr is set, QUIC uses a separate socket.
 package host
 
 import (
@@ -69,6 +69,8 @@ const (
 	// before each ICE session. The response must be JSON with "username" and
 	// "password" (or "credential") fields. Covers Twilio, Metered.ca, etc.
 	TURNCredentialRESTAPI
+	// TURNCredentialHTTP is the preferred alias for TURNCredentialRESTAPI.
+	TURNCredentialHTTP = TURNCredentialRESTAPI
 )
 
 // TURNServer describes a TURN relay server and how to obtain credentials for it.
@@ -77,6 +79,9 @@ type TURNServer struct {
 	// URL is the TURN server address without embedded credentials,
 	// e.g. "turn:turn.example.com:3478?transport=udp".
 	URL string
+	// URLs lists multiple TURN server addresses (e.g. UDP + TCP + TLS endpoints)
+	// sharing the same credential configuration.
+	URLs []string
 	// CredentialType selects the credential acquisition method.
 	CredentialType TURNCredentialType
 	// Username is the static username (Static) or base username prefix (HMAC).
@@ -86,6 +91,17 @@ type TURNServer struct {
 	Credential string
 	// CredentialURL is the HTTP endpoint that returns short-lived credentials (RESTAPI only).
 	CredentialURL string
+	// Method selects the HTTP method for CredentialURL ("POST" default, or "GET").
+	Method string
+	// Headers adds optional custom HTTP headers to the CredentialURL request.
+	Headers map[string]string
+	// Body is the exact raw HTTP request body sent to CredentialURL (e.g. JSON).
+	Body string
+	// TTLSeconds overrides the HMAC credential validity duration (default 3600s).
+	TTLSeconds int
+	// SignAID, when true, attaches a2al-http-v1 signatures signed by the node AID
+	// to requests sent to CredentialURL.
+	SignAID bool
 }
 
 // Config wires DHT + QUIC.
@@ -94,7 +110,6 @@ type TURNServer struct {
 // The Transport interface, protocol wire format (NodeInfo.IP 4/16 bytes,
 // observed_addr 6/18 bytes), and endpoint URL model ("quic://[v6]:port") are
 // all IPv6-ready. Set Config.DisableIPv6 = true to force IPv4-only sockets.
-// v6 candidate collection (candidates.go ③④) is the next step (Layer 1 M3).
 type Config struct {
 	KeyStore crypto.KeyStore
 	// ListenAddr is the DHT UDP bind address, e.g. ":5001".
@@ -110,7 +125,7 @@ type Config struct {
 	PrivateKey       ed25519.PrivateKey
 	MinObservedPeers int
 	FallbackHost     string
-	// DisableUPnP skips IGD port mapping for the QUIC UDP port (Phase 2b).
+	// DisableUPnP skips IGD port mapping for the QUIC UDP port.
 	DisableUPnP bool
 
 	// DisableIPv6, when true, forces all sockets to IPv4-only (udp4).
@@ -134,13 +149,16 @@ type Config struct {
 	// Supports Static, HMAC (coturn use-auth-secret), and REST API credential types.
 	// Credentials are resolved per ICE session and never published to the DHT.
 	TURNServers []TURNServer
+	// InboundRelay controls TURN relay behaviour on incoming data-plane ICE
+	// connections. Empty defaults to InboundRelayAccept (Caller-Pays).
+	InboundRelay InboundRelayMode
 	// ICEPublishTurns is retained for decoding old records; new nodes do not publish turns[].
 	// Deprecated: callee-pays TURN relay addresses are exchanged via trickle ICE, not the DHT.
 	ICEPublishTurns []string
 	// Logger is forwarded to the DHT node for diagnostic logging (reply failures, RPC retries).
 	// If nil, slog.Default() is used.
 	Logger *slog.Logger
-	// SeenPeersPath is forwarded to the DHT node for seenPeers persistence (spec §7.3).
+	// SeenPeersPath is forwarded to the DHT node for seenPeers persistence.
 	// Empty disables persistence.
 	SeenPeersPath string
 	// LearnedPathFirst enables learned-path outbound selection in the DHT node.
@@ -188,10 +206,10 @@ type agentEntry struct {
 	addr           a2al.Address
 	priv           ed25519.PrivateKey
 	cert           tls.Certificate
-	delegationCBOR []byte // non-nil for Phase 3 delegated agents
+	delegationCBOR []byte // non-nil for delegated agents
 }
 
-// Host is the Phase 2a runtime.
+// Host manages the node-level DHT, NAT sensing, and QUIC transport runtime.
 //
 // Identity layering strategy:
 //   - DHT and signaling transport use node identity.
@@ -212,7 +230,7 @@ type Host struct {
 
 	// stunProber sends STUN Binding Requests on the shared DHT/QUIC socket
 	// (UDPMux) so the reflected port is the real NAT-mapped QUIC port.
-	// Nil in split-port mode (cfg.QUICListenAddr != "") until Item 5 is done.
+	// Nil in split-port mode (cfg.QUICListenAddr != "").
 	stunProber *muxSTUNProber
 
 	agentsMu sync.RWMutex
@@ -222,18 +240,22 @@ type Host struct {
 	// secret is the join password from AccessToken (empty if none).
 	// src is the QUIC remote address (for holder-side logging / rate limits).
 	// Nil means allow (tests / hosts without a registry).
-	decideAccess func(local, remote a2al.Address, secret string, src net.Addr) bool
-	svcMu        sync.Mutex
-	svcStream    map[quic.Connection]struct{}
-	envStream    map[quic.Connection]struct{}
-	bidiStream   map[quic.Connection]struct{}
-	bidiEnabled  bool
+	decideAccess  func(local, remote a2al.Address, secret string, src net.Addr) bool
+	svcMu         sync.Mutex
+	svcStream     map[quic.Connection]struct{}
+	envStream     map[quic.Connection]struct{}
+	custodyStream map[quic.Connection]struct{}
+	bidiStream    map[quic.Connection]struct{}
+	bidiEnabled   bool
 
-	// peerPubkeys caches the Ed25519 identity public key for each peer AID
-	// observed via verified incoming mailbox records.  A given AID always maps
-	// to the same key (the key is the AID's preimage), so no TTL is needed.
-	// Used by SendMailboxForAgent to skip a DHT endpoint lookup when possible.
-	peerPubkeys sync.Map // a2al.Address → ed25519.PublicKey
+	// peerPubs caches cryptographically verified Ed25519 operational public keys
+	// observed via mTLS, verified DHT 0x01 records, mailbox, or SealedEnvelope.
+	// Optional disk persistence (EnablePeerPubkeyPersistence) survives restarts
+	// so single-sided offline custody sealing works even when a peer's 0x01 TTL
+	// expired; fresh live verification always overwrites disk-loaded entries.
+	peerPubMu   sync.Mutex
+	peerPubs    map[a2al.Address]peerPubkeyEntry
+	peerPubPath string
 
 	// punchExpectMu guards punchExpect, which demultiplexes incoming QUIC
 	// connections on the shared listener to active local punchDial sessions for a
@@ -256,6 +278,22 @@ type Host struct {
 	// ephemeralV4Listen overrides net.ListenPacket("udp4", ":0") for connectRace's
 	// isolated direct-QUIC v4 transport in tests. Nil uses net.ListenPacket.
 	ephemeralV4Listen func() (net.PacketConn, error)
+
+	// iceNetFactory overrides newCandidateNet() for ICE sessions in tests.
+	// Nil uses stdnet.NewNet().
+	iceNetFactory func() (*candidateNet, error)
+
+	// turnCache caches HTTP-fetched TURN credentials with singleflight and
+	// negative caching.
+	turnCache *turnCredCache
+
+	// turnCfgMu guards runtime hot-reloaded TURN server list and inbound policy.
+	// When turnCfgInit is true (always for Hosts built via New), live fields
+	// supersede cfg.TURNServers / cfg.InboundRelay.
+	turnCfgMu    sync.RWMutex
+	turnCfgInit  bool
+	turnServers  []TURNServer
+	inboundRelay InboundRelayMode
 
 	extipMu          sync.Mutex
 	extipSnap        string                  // "ip:port" (STUN) or "ip" (HTTP); empty = not yet resolved
@@ -415,25 +453,30 @@ func New(cfg Config) (*Host, error) {
 	}
 
 	h := &Host{
-		cfg:        cfg,
-		log:        hlog,
-		addr:       myAddr,
-		priv:       priv,
-		mux:        mux,
-		node:       node,
-		sense:      sense,
-		quicTr:     qt,
-		hasV4:      outboundIPv4() != nil,
-		hasV6:      !cfg.DisableIPv6 && outboundIPv6() != nil,
-		punchPool:  punchPool,
-		svcStream:  make(map[quic.Connection]struct{}),
-		envStream:  make(map[quic.Connection]struct{}),
-		bidiStream: make(map[quic.Connection]struct{}),
+		cfg:           cfg,
+		log:           hlog,
+		addr:          myAddr,
+		priv:          priv,
+		mux:           mux,
+		node:          node,
+		sense:         sense,
+		quicTr:        qt,
+		hasV4:         outboundIPv4() != nil,
+		hasV6:         !cfg.DisableIPv6 && outboundIPv6() != nil,
+		punchPool:     punchPool,
+		svcStream:     make(map[quic.Connection]struct{}),
+		envStream:     make(map[quic.Connection]struct{}),
+		custodyStream: make(map[quic.Connection]struct{}),
+		bidiStream:    make(map[quic.Connection]struct{}),
 		agents: map[a2al.Address]*agentEntry{
 			myAddr: {addr: myAddr, priv: priv, cert: defaultCert},
 		},
 	}
 	h.iceCache.init()
+	h.turnCache = newTURNCredCache(nil)
+	h.turnCfgInit = true
+	h.turnServers = cloneTURNServers(cfg.TURNServers)
+	h.inboundRelay = cfg.InboundRelay
 	h.nodeTransPool = newNodeTransportPool(hlog)
 	h.nodeTransServer = newNodeTransportServer(hlog)
 	punchPool.bind(h)
@@ -487,7 +530,7 @@ func (h *Host) RegisterAgent(addr a2al.Address, priv ed25519.PrivateKey) error {
 	return nil
 }
 
-// RegisterDelegatedAgent adds a Phase 3 agent whose operational key is authorized
+// RegisterDelegatedAgent adds a delegated agent whose operational key is authorized
 // by a DelegationProof (delegationCBOR). The proof is embedded in endpoint records
 // so DHT nodes can verify the authority of the operational key independently.
 func (h *Host) RegisterDelegatedAgent(addr a2al.Address, opPriv ed25519.PrivateKey, delegationCBOR []byte) error {
@@ -541,8 +584,8 @@ func (h *Host) QUICLocalAddr() *net.UDPAddr {
 
 // isMainQUICConn reports whether qc rides on this Host's main QUIC socket
 // (direct QUIC or DCUtR punch via h.quicTr) rather than a separate ephemeral
-// UDP socket (e.g. pion/ice). Used to keep ephemeral ICE socket observations
-// out of the main socket's natsense tracker.
+// UDP socket (e.g. pion/ice), keeping ephemeral ICE socket observations out
+// of the main socket's natsense tracker.
 func (h *Host) isMainQUICConn(qc quic.Connection) bool {
 	if qc == nil {
 		return false
@@ -924,7 +967,7 @@ func (h *Host) runMappingProbeV4(ctx context.Context) {
 		"max_same_port", maxCount, "distinct_ports", len(counts))
 }
 
-// BuildEndpointPayload builds ordered, deduplicated quic:// candidates (Phase 2b).
+// BuildEndpointPayload builds ordered, deduplicated quic:// candidates.
 // UPnP discovery and external IP probing (STUN + HTTP) run concurrently.
 func (h *Host) BuildEndpointPayload(ctx context.Context) (protocol.EndpointPayload, error) {
 	t0 := time.Now()
@@ -942,9 +985,9 @@ func (h *Host) BuildEndpointPayload(ctx context.Context) (protocol.EndpointPaylo
 	}
 
 	// Inform the DHT node of our public IPv4 so it can detect NAT hairpin peers
-	// (nodes behind the same NAT share the same public IP).  IPv6 GUA nodes are
+	// (nodes behind the same NAT share the same public IP). IPv6 GUA nodes are
 	// directly reachable without hairpinning, so v6 hairpin detection is
-	// intentionally skipped. The v6 IP is stored separately for auxiliary node self-identification.
+	// skipped. The v6 IP is stored separately for auxiliary node self-identification.
 	if ext != "" {
 		ipStr := ext
 		if host, _, err := net.SplitHostPort(ext); err == nil {
@@ -970,7 +1013,7 @@ func (h *Host) BuildEndpointPayload(ctx context.Context) (protocol.EndpointPaylo
 	}
 
 	// Signal URLs: publish only live connections (or explicit config).
-	// turns[] is intentionally not published: callee-pays TURN relay addresses are
+	// turns[] is not published: callee-pays TURN relay addresses are
 	// exchanged via trickle ICE during sessions, not stored in the DHT.
 	signals := h.publishSignalURLs()
 	var signal string
@@ -1433,7 +1476,7 @@ func (h *Host) clearUPnP(callCleanup bool) {
 }
 
 // SymmetricNATReachabilityHint returns a user-facing note when NAT looks symmetric.
-// Phase 2b does not guarantee inbound QUIC from arbitrary peers; TURN is deferred.
+// Inbound QUIC from arbitrary peers is not guaranteed without relay.
 func (h *Host) SymmetricNATReachabilityHint() string {
 	if h.sense.InferNATType() != protocol.NATSymmetric {
 		return ""
@@ -1452,7 +1495,7 @@ func (h *Host) PublishEndpointBuilt(ctx context.Context, ep protocol.EndpointPay
 }
 
 // PublishEndpointForAgent publishes an endpoint record signed by the given registered agent.
-// For Phase 3 delegated agents (registered via RegisterDelegatedAgent), the record embeds
+// For delegated agents (registered via RegisterDelegatedAgent), the record embeds
 // the DelegationProof so DHT nodes can verify the operational key's authority.
 func (h *Host) PublishEndpointForAgent(ctx context.Context, agentAddr a2al.Address, seq uint64, ttl uint32) error {
 	ep, err := h.BuildEndpointPayload(ctx)
@@ -1498,7 +1541,19 @@ func (h *Host) PublishRecord(ctx context.Context, rec protocol.SignedRecord) err
 
 func (h *Host) Resolve(ctx context.Context, target a2al.Address) (*protocol.EndpointRecord, error) {
 	q := dht.NewQuery(h.node)
-	return q.Resolve(ctx, a2al.NodeIDFromAddress(target))
+	er, err := q.Resolve(ctx, a2al.NodeIDFromAddress(target))
+	if err == nil && h.node != nil {
+		now := time.Now()
+		for _, sr := range h.node.LocalStoreGet(a2al.NodeIDFromAddress(target), protocol.RecTypeEndpoint) {
+			if bytes.Equal(sr.Address, target[:]) &&
+				len(sr.Pubkey) == ed25519.PublicKeySize &&
+				protocol.VerifySignedRecord(sr, now) == nil {
+				h.storeVerifiedPeerPubkey(target, sr.Pubkey)
+				break
+			}
+		}
+	}
+	return er, err
 }
 
 // ResolveNetwork is Resolve without the local-store fast path.
@@ -1509,7 +1564,13 @@ func (h *Host) ResolveNetwork(ctx context.Context, target a2al.Address) (*protoc
 
 func (h *Host) resolveNetwork(ctx context.Context, target a2al.Address) (*protocol.EndpointRecord, protocol.SignedRecord, error) {
 	q := dht.NewQuery(h.node)
-	return q.ResolveNetwork(ctx, a2al.NodeIDFromAddress(target))
+	er, sr, err := q.ResolveNetwork(ctx, a2al.NodeIDFromAddress(target))
+	if err == nil && bytes.Equal(sr.Address, target[:]) &&
+		len(sr.Pubkey) == ed25519.PublicKeySize &&
+		protocol.VerifySignedRecord(sr, time.Now()) == nil {
+		h.storeVerifiedPeerPubkey(target, sr.Pubkey)
+	}
+	return er, sr, err
 }
 
 // FindRecords runs iterative FIND_VALUE for the given RecType filter (0 = all types).
@@ -1605,6 +1666,9 @@ func (h *Host) doDialerControlStream(ctx context.Context, conn quic.Connection, 
 	if caps.Envelope {
 		h.noteEnvelopeStream(conn)
 	}
+	if caps.Custody {
+		h.noteCustodyStream(conn)
+	}
 	return nil
 }
 
@@ -1666,6 +1730,29 @@ func (h *Host) noteEnvelopeStream(conn quic.Connection) {
 		<-conn.Context().Done()
 		h.svcMu.Lock()
 		delete(h.envStream, conn)
+		h.svcMu.Unlock()
+	}()
+}
+
+// PeerCustodyStream reports whether the peer advertised a2cb on Stream 0.
+func (h *Host) PeerCustodyStream(conn quic.Connection) bool {
+	if h == nil || conn == nil {
+		return false
+	}
+	h.svcMu.Lock()
+	defer h.svcMu.Unlock()
+	_, ok := h.custodyStream[conn]
+	return ok
+}
+
+func (h *Host) noteCustodyStream(conn quic.Connection) {
+	h.svcMu.Lock()
+	h.custodyStream[conn] = struct{}{}
+	h.svcMu.Unlock()
+	go func() {
+		<-conn.Context().Done()
+		h.svcMu.Lock()
+		delete(h.custodyStream, conn)
 		h.svcMu.Unlock()
 	}()
 }
@@ -1884,10 +1971,9 @@ func (h *Host) agentConnFromQUIC(ctx context.Context, conn quic.Connection, fall
 		ac.Remote = remote
 	}
 
-	// Quick SNI hint (no network I/O).  Used as initial value for ac.Local
-	// until the control-stream exchange in serveGatewayConn overwrites it.
-	// Intentionally kept for backward-compat with any dialer that sends a
-	// valid SNI but no a2r2 frame; will be dropped when SNI camouflage lands.
+	// Quick SNI hint (no network I/O) providing the initial value for ac.Local
+	// until the control-stream exchange overwrites it. Retained for backward
+	// compatibility with dialers that send a valid SNI without an a2r2 frame.
 	if sni := state.ServerName; sni != "" {
 		if addr, err := a2al.ParseAddress(sni); err == nil {
 			h.agentsMu.RLock()
@@ -1918,17 +2004,35 @@ func (h *Host) agentConnFromQUIC(ctx context.Context, conn quic.Connection, fall
 // indefinitely.  Returns an error if the exchange fails or the resolved
 // address is not a registered agent on this host.
 func (h *Host) ResolveInboundAgent(ctx context.Context, conn quic.Connection) (a2al.Address, error) {
-	target, err := h.doAcceptorControlStream(ctx, conn)
+	target, _, err := h.ResolveInboundAgentOrDHT(ctx, conn, false)
+	return target, err
+}
+
+// ResolveInboundAgentOrDHT accepts Stream 0 on conn and inspects its first
+// 4 bytes. If the prefix matches a2r1 or a2r2, it completes the standard Mode A
+// control-stream exchange and returns (localAgent, nil, nil).
+//
+// Otherwise, when allowDHTFallback is true (caller verified the connection
+// targets the node identity with an authenticated mTLS remote peer), it reads
+// the remaining Stream 0 payload under a bounded 3 s deadline and 64 KiB cap
+// and returns (zero, rawDHT, nil) so the caller can cryptographically verify
+// and adopt the connection into Mode B (DHTpunchPool). When allowDHTFallback is
+// false, non-a2r* streams are rejected identically to ResolveInboundAgent.
+func (h *Host) ResolveInboundAgentOrDHT(ctx context.Context, conn quic.Connection, allowDHTFallback bool) (a2al.Address, []byte, error) {
+	target, rawDHT, err := h.doAcceptorControlStreamOrDHT(ctx, conn, allowDHTFallback)
 	if err != nil {
-		return a2al.Address{}, err
+		return a2al.Address{}, nil, err
+	}
+	if len(rawDHT) > 0 {
+		return a2al.Address{}, rawDHT, nil
 	}
 	h.agentsMu.RLock()
 	_, ok := h.agents[target]
 	h.agentsMu.RUnlock()
 	if !ok {
-		return a2al.Address{}, errors.New("a2al/host: agent not registered")
+		return a2al.Address{}, nil, errors.New("a2al/host: agent not registered")
 	}
-	return target, nil
+	return target, nil, nil
 }
 
 // doAcceptorControlStream accepts Stream 0, reads the route frame, and (for
@@ -1940,27 +2044,43 @@ func (h *Host) ResolveInboundAgent(ctx context.Context, conn quic.Connection) (a
 // Supports both a2r1 (legacy, no control exchange) and a2r2 (full exchange).
 // Unknown magic bytes are rejected; the caller falls back to SNI routing.
 func (h *Host) doAcceptorControlStream(ctx context.Context, conn quic.Connection) (a2al.Address, error) {
+	target, _, err := h.doAcceptorControlStreamOrDHT(ctx, conn, false)
+	return target, err
+}
+
+func (h *Host) doAcceptorControlStreamOrDHT(ctx context.Context, conn quic.Connection, allowDHTFallback bool) (a2al.Address, []byte, error) {
 	str, err := conn.AcceptStream(ctx)
 	if err != nil {
-		return a2al.Address{}, err
+		return a2al.Address{}, nil, err
 	}
 
-	// Read magic (4 B) + target address (21 B).
-	var header [25]byte
-	if _, err := io.ReadFull(str, header[:]); err != nil {
+	// Read 4-byte magic first so non-a2r* Stream 0 payloads (e.g. a misrouted
+	// Mode B signed DHT RPC on nodeAddr) can be recovered intact without
+	// over-reading or breaking short/malformed streams.
+	var magic [4]byte
+	if _, err := io.ReadFull(str, magic[:]); err != nil {
 		str.CancelRead(0)
 		_ = str.Close()
-		return a2al.Address{}, err
+		return a2al.Address{}, nil, err
 	}
-	magic := header[:4]
-	var addr a2al.Address
-	copy(addr[:], header[4:])
 
-	switch string(magic) {
+	switch string(magic[:]) {
 	case string(agentRouteMagic): // a2r1: legacy — no control exchange
-		return addr, nil
+		var addr a2al.Address
+		if _, err := io.ReadFull(str, addr[:]); err != nil {
+			str.CancelRead(0)
+			_ = str.Close()
+			return a2al.Address{}, nil, err
+		}
+		return addr, nil, nil
 
 	case string(agentRouteMagicV2): // a2r2: full control exchange
+		var addr a2al.Address
+		if _, err := io.ReadFull(str, addr[:]); err != nil {
+			str.CancelRead(0)
+			_ = str.Close()
+			return a2al.Address{}, nil, err
+		}
 
 		// Read dialer's control messages (blocks until dialer FIN).
 		heldSeq, _, bidirectional, rerr := readDialerMsgs(str)
@@ -1979,17 +2099,35 @@ func (h *Host) doAcceptorControlStream(ctx context.Context, conn quic.Connection
 			h.log.Debug("control: send acceptor msgs", "err", serr)
 		}
 
-		return addr, nil
+		return addr, nil, nil
 
 	default:
-		str.CancelRead(0)
+		if !allowDHTFallback {
+			str.CancelRead(0)
+			_ = str.Close()
+			return a2al.Address{}, nil, errors.New("a2al/host: bad agent-route magic")
+		}
+		// Bounded read for speculative Mode B signed DHT payload on Stream 0.
+		_ = str.SetReadDeadline(time.Now().Add(3 * time.Second))
+		rest, rerr := io.ReadAll(io.LimitReader(str, int64(maxDHTPunchMsg-len(magic)+1)))
+		if rerr != nil || len(rest) > maxDHTPunchMsg-len(magic) {
+			str.CancelRead(0)
+			_ = str.Close()
+			if rerr != nil {
+				return a2al.Address{}, nil, rerr
+			}
+			return a2al.Address{}, nil, errors.New("a2al/host: stream 0 dht payload too large")
+		}
 		_ = str.Close()
-		return a2al.Address{}, errors.New("a2al/host: bad agent-route magic")
+		raw := make([]byte, len(magic)+len(rest))
+		copy(raw, magic[:])
+		copy(raw[len(magic):], rest)
+		return a2al.Address{}, raw, nil
 	}
 }
 
 // StartDebugHTTP listens on addr and serves /debug/* JSON for both DHT
-// and Phase 2 host state. Returns a stop function.
+// and host state. Returns a stop function.
 func (h *Host) StartDebugHTTP(addr string) (stop func(), err error) {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -2015,6 +2153,13 @@ func (h *Host) Close() error {
 	h.upnpMu.Lock()
 	h.upnpFailRetryAfter = time.Time{}
 	h.upnpMu.Unlock()
+
+	// Close all active and draining Mode B QUIC connections BEFORE closing
+	// qListen/quicTr so quic.Transport.Close() does not stall up to 3s waiting
+	// for idle Mode B connections to drain.
+	if h.punchPool != nil {
+		h.punchPool.Close()
+	}
 
 	var errs []error
 	if h.qListen != nil {

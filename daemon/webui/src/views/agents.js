@@ -1,11 +1,6 @@
 import {
   esc,
   shortAid,
-  aidAvStyle,
-  aliasOf,
-  setAliasOf,
-  ensureAlias,
-  nextUniqueDefaultAlias,
   labelAid,
   setLoading,
   parseCardData,
@@ -13,11 +8,22 @@ import {
   base64ToUtf8,
   isLinkReachableConnectError,
 } from '../util.js';
+import {
+  aidIdenticonHTML,
+  resolveDisplayName,
+  displayNameOf,
+  seedOwnAgents,
+  hydrateOwnCards,
+  subscribeNames,
+  getOwnAgent,
+} from '../identity-names.js';
 import { ed25519 } from '@noble/curves/ed25519.js';
 import { encode as cborEncode } from 'cborg';
 import { encrypt, decrypt, isEnvelope } from '../crypto.js';
-import { openProfileModal } from '../profile-modal.js';
+import { openProfileModal, mountOwnNameEditor, nicknameBadgeHTML, cardLampHTML } from '../profile-modal.js';
 import { openACLModal } from '../acl-modal.js';
+import { openCustodyAgentModal } from '../custody-agent-modal.js';
+import { custodyLampHTML, openCustodyHostModal } from '../custody-host-panel.js';
 import { openPublishModal } from '../publish-modal.js';
 import { openGroupBubble } from './group-bubble.js';
 import { QR_ICON_SVG, openQrModal } from '../qr.js';
@@ -261,6 +267,7 @@ export async function renderAgents(mount, ctx) {
   try {
     const res = await api('/agents');
     agents = res.agents || [];
+    seedOwnAgents(agents);
   } catch (e) {
     mount.innerHTML = `<p class="muted">${esc(t('common.error', { msg: e.message }))}</p>`;
     return;
@@ -359,8 +366,8 @@ export async function renderAgents(mount, ctx) {
     const dir  = sortDir === 'asc' ? 1 : -1;
     if (sortBy === 'alias') {
       copy.sort((a, b) => {
-        const la = (aliasOf(a.aid) || a.aid).toLowerCase();
-        const lb = (aliasOf(b.aid) || b.aid).toLowerCase();
+        const la = (displayNameOf(a.aid) || a.aid).toLowerCase();
+        const lb = (displayNameOf(b.aid) || b.aid).toLowerCase();
         return (la < lb ? -1 : la > lb ? 1 : 0) * dir;
       });
     } else {
@@ -389,24 +396,51 @@ export async function renderAgents(mount, ctx) {
   };
   renderList();
 
+  // Loopback-only hydration of each own AID's relation card (zero network traffic).
+  const unsubNames = subscribeNames((changed) => {
+    if (!listContainer.isConnected) {
+      unsubNames();
+      return;
+    }
+    const set = new Set(changed || []);
+    for (const card of listContainer.querySelectorAll('.ag2-card[data-aid]')) {
+      const aid = card.dataset.aid;
+      if (set.size && !set.has(aid)) continue;
+      const res = resolveDisplayName(aid);
+      const nameEl = card.querySelector('.ag2-alias');
+      if (nameEl) nameEl.textContent = res.name;
+      const visEl = card.querySelector('[data-vis-slot]');
+      if (visEl) visEl.innerHTML = nicknameBadgeHTML(t, res.nicknameScope);
+      const refEl = card.querySelector('[data-card-ref]');
+      if (refEl) {
+        const showRef = !!(res.pubName && res.pubName !== res.name);
+        refEl.textContent = showRef ? `· ${t('agent.card.ref_prefix')}${res.pubName}` : '';
+        refEl.classList.toggle('hidden', !showRef);
+      }
+      const cardBtn = card.querySelector('[data-edit-profile]');
+      if (cardBtn) cardBtn.innerHTML = `${cardLampHTML(res.hasPublicCard)} ${esc(t('agent.action.card'))}`;
+    }
+  });
+  hydrateOwnCards(api, agents).catch(() => {});
+
   // ── Agent card builder ──────────────────────────────────────────────────
   function buildAgentCard(ag, svcExpanded, allAgents, idx) {
     const st = agentStatus(ag);
-    // Auto-assign a default alias if none is stored yet
-    if (!aliasOf(ag.aid)) ensureAlias(ag.aid);
-    const alias = aliasOf(ag.aid);
+    const resolved = resolveDisplayName(ag.aid);
+    const alias = resolved.name;
     const isDemoActive = ag.demo_active;
     const card = document.createElement('div');
     card.className = 'card ag2-card';
     card.dataset.status = tcpAccentCls(ag);
     card.dataset.aid = ag.aid;
 
-    const initials = (alias.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '') || ag.aid).slice(0, 2).toUpperCase();
     const aclPaid = !!(ag.acl && ag.acl.paid && ag.acl.default === 'deny');
     const aclDeny = !!(ag.acl && ag.acl.default === 'deny');
     const aclText = aclPaid ? t('acl.badge.billing') : aclDeny ? t('acl.badge.restricted') : t('acl.badge.public');
     const aclIcon = aclPaid ? '💳 ' : aclDeny ? '🔒 ' : '🌐 ';
     const aclCls  = aclPaid ? 'md-paid' : aclDeny ? 'md-ok' : 'md-acc';
+
+    const showCardRef = !!(resolved.pubName && resolved.pubName !== alias);
 
     // ── § Basic info (Bento Top + 2-Col Middle: Governance Left | Compact 2-Row Local Service Right) ──
     const infoDiv = document.createElement('div');
@@ -414,17 +448,19 @@ export async function renderAgents(mount, ctx) {
     infoDiv.innerHTML = `
       <div class="ag2-info-top">
         <div class="ag2-id-left">
-          <div class="ag2-avatar" style="${aidAvStyle(ag.aid)}">${esc(initials)}</div>
+          ${aidIdenticonHTML(ag.aid, 'ag2-avatar')}
           <div class="ag2-aid-col">
             <div class="ag2-aid-row">
               <span class="ag2-alias" id="ag-alias-${idx}">${esc(alias)}</span>
-              <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.alias.set'))}">✎</button>
+              <span data-vis-slot>${nicknameBadgeHTML(t, resolved.nicknameScope)}</span>
+              <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.name.edit'))}">✎</button>
               <span class="k-tag">${esc(agentKind(ag.aid))}</span>
             </div>
             <div class="ag2-sub-row">
               <span class="aid-short mono">${esc(shortAid(ag.aid))}</span>
               <button type="button" class="btn btn-ghost btn-xs" data-copy title="${esc(t('common.copy'))}">\u29c9</button>
               <button type="button" class="btn btn-ghost btn-xs" data-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>
+              <span class="ag2-card-ref muted${showCardRef ? '' : ' hidden'}" data-card-ref>${showCardRef ? `· ${esc(t('agent.card.ref_prefix'))}${esc(resolved.pubName)}` : ''}</span>
             </div>
           </div>
         </div>
@@ -434,13 +470,7 @@ export async function renderAgents(mount, ctx) {
         </div>
       </div>
 
-      <div id="ag-alias-form-${idx}" class="field" style="display:none;margin:0;max-width:18rem">
-        <label>${esc(t('agent.alias.local_label'))}</label>
-        <input type="text" class="ag2-alias-input" maxlength="24"
-          value="${esc(alias)}" placeholder="${esc(t('agent.alias.placeholder'))}"
-          style="width:100%" />
-        <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
-      </div>
+      <div id="ag-alias-form-${idx}" class="ag2-name-editor" style="display:none"></div>
 
       <div class="ag2-mid-grid">
         <div class="ag2-gov-col">
@@ -453,8 +483,9 @@ export async function renderAgents(mount, ctx) {
             ${ag.published_to_dht
               ? `<button type="button" class="btn btn-secondary btn-sm" data-pub>${esc(t('agent.action.republish'))}</button>`
               : `<button type="button" class="btn btn-primary btn-sm" data-pub-now>${esc(t('agent.action.publish'))}</button>`}
-            <button type="button" class="btn btn-secondary btn-sm" data-edit-profile>${esc(t('agent.action.edit_profile'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-edit-profile>${cardLampHTML(resolved.hasPublicCard)} ${esc(t('agent.action.card'))}</button>
             <button type="button" class="btn btn-secondary btn-sm" data-edit-acl>${esc(t('agent.action.acl'))}</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-offline-delegate>${esc(t('agent.action.offline_delegate'))}</button>
             <button type="button" class="btn btn-secondary btn-sm" data-room>${esc(t('group.bubble.action'))}</button>
             <button type="button" class="btn btn-secondary btn-sm" data-export>${esc(t('agent.action.export'))}</button>
             <button type="button" class="btn btn-danger btn-sm" data-del>${esc(t('agent.action.delete'))}</button>
@@ -473,8 +504,9 @@ export async function renderAgents(mount, ctx) {
             ${ag.service_tcp
               ? `<span class="mono ag2-tcp-addr">${esc(ag.service_tcp)}</span>`
               : `<span class="muted" style="font-size:.77rem">—</span>`}
-            <div style="display:flex;gap:5px;flex-shrink:0;">
+            <div style="display:flex;gap:5px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end">
               <button type="button" class="btn btn-secondary btn-xs" data-edit-tcp>${esc(t('agent.tcp.edit'))}</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-custody-host>${custodyLampHTML(!!ag.custody_host_enabled)} ${esc(t('custody.host.btn'))}</button>
               ${isDemoActive
                 ? `<button type="button" class="btn btn-secondary btn-xs" data-demo-stop-tcp>${esc(t('demo.stop'))}</button>`
                 : !ag.service_tcp
@@ -493,40 +525,59 @@ export async function renderAgents(mount, ctx) {
         </div>
       </div>`;
 
-    // copy AID & QR
+    // copy bare AID; QR silently upgrades to card_uri when Offline Delegation is bound
     infoDiv.querySelector('[data-copy]').onclick = () => copyText(ag.aid);
-    infoDiv.querySelector('[data-qr]').onclick = () => openQrModal(ctx, {
-      title: t('qr.title.agent'),
-      subtitle: aliasOf(ag.aid) || '',
-      kind: 'aid',
-      value: ag.aid,
-    });
+    infoDiv.querySelector('[data-qr]').onclick = async () => {
+      let qrValue = ag.aid;
+      try {
+        const info = await api(`/agents/${encodeURIComponent(ag.aid)}/custody`);
+        if (info?.card_uri) qrValue = info.card_uri;
+      } catch (_) { /* fall back to bare AID */ }
+      openQrModal(ctx, {
+        title: t('qr.title.agent'),
+        subtitle: displayNameOf(ag.aid),
+        kind: qrValue === ag.aid ? 'aid' : 'card',
+        value: qrValue,
+        fallbackAid: ag.aid,
+      });
+    };
 
-    // alias edit
+    // Unified own authoritative name + visibility editor
     const aliasForm = infoDiv.querySelector(`#ag-alias-form-${idx}`);
     infoDiv.querySelector('[data-alias]').onclick = () => {
-      aliasForm.style.display = aliasForm.style.display === 'none' ? '' : 'none';
-      if (aliasForm.style.display !== 'none') aliasForm.querySelector('input').focus();
-    };
-    const saveAlias = () => {
-      const v = aliasForm.querySelector('input').value.trim();
-      // If cleared, regenerate a default alias instead of leaving blank
-      const finalAlias = v || nextUniqueDefaultAlias();
-      setAliasOf(ag.aid, finalAlias);
-      const existing = infoDiv.querySelector(`#ag-alias-${idx}`);
-      if (existing) existing.textContent = finalAlias;
-      const avEl = infoDiv.querySelector('.ag2-avatar');
-      if (avEl) {
-        const nextInit = (finalAlias.replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '') || ag.aid).slice(0, 2).toUpperCase();
-        avEl.textContent = nextInit;
+      const open = aliasForm.style.display !== 'none';
+      if (open) {
+        aliasForm.style.display = 'none';
+        aliasForm.innerHTML = '';
+        return;
       }
-      aliasForm.style.display = 'none';
+      aliasForm.style.display = '';
+      mountOwnNameEditor(aliasForm, {
+        ctx,
+        agent: getOwnAgent(ag.aid) || ag,
+        onSaved: (nextRes) => {
+          aliasForm.style.display = 'none';
+          aliasForm.innerHTML = '';
+          const existing = infoDiv.querySelector(`#ag-alias-${idx}`);
+          if (existing) existing.textContent = nextRes.name;
+          const visEl = infoDiv.querySelector('[data-vis-slot]');
+          if (visEl) visEl.innerHTML = nicknameBadgeHTML(t, nextRes.nicknameScope);
+          const refEl = infoDiv.querySelector('[data-card-ref]');
+          if (refEl) {
+            const showRef = !!(nextRes.pubName && nextRes.pubName !== nextRes.name);
+            refEl.textContent = showRef ? `· ${t('agent.card.ref_prefix')}${nextRes.pubName}` : '';
+            refEl.classList.toggle('hidden', !showRef);
+          }
+          const cardBtn = infoDiv.querySelector('[data-edit-profile]');
+          if (cardBtn) cardBtn.innerHTML = `${cardLampHTML(nextRes.hasPublicCard)} ${esc(t('agent.action.card'))}`;
+          onRefresh();
+        },
+        onCancel: () => {
+          aliasForm.style.display = 'none';
+          aliasForm.innerHTML = '';
+        },
+      });
     };
-    aliasForm.querySelector('input').addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') saveAlias();
-      if (e.key === 'Escape') { aliasForm.style.display = 'none'; }
-    });
-    aliasForm.querySelector('input').addEventListener('blur', saveAlias);
 
     // service_tcp edit
     const tcpForm = infoDiv.querySelector(`#ag-tcp-form-${idx}`);
@@ -607,6 +658,8 @@ export async function renderAgents(mount, ctx) {
     infoDiv.querySelector('[data-room]').onclick = () => openGroupBubble(ctx, ag);
     infoDiv.querySelector('[data-edit-profile]').onclick = () => openProfileModal(ctx, ag);
     infoDiv.querySelector('[data-edit-acl]').onclick = () => openACLModal(ctx, ag);
+    infoDiv.querySelector('[data-offline-delegate]').onclick = () => openCustodyAgentModal(ctx, ag);
+    infoDiv.querySelector('[data-custody-host]').onclick = () => openCustodyHostModal(ctx, ag);
 
     card.appendChild(infoDiv);
 
@@ -914,7 +967,9 @@ export async function renderAgents(mount, ctx) {
               el.textContent = t('discover.ping.ok', { ms: Math.round(performance.now() - t0) });
               el.style.color = 'var(--success)';
             } else {
-              el.textContent = e.status === 412 ? t('connect.no_direct_path') : t('connect.peer_offline');
+              el.textContent = e.status === 402 ? t('connect.relay_quota_exceeded')
+                : e.status === 412 ? t('connect.no_direct_path')
+                : t('connect.peer_offline');
               el.style.color = 'var(--error)';
             }
           } finally {
@@ -969,7 +1024,7 @@ export async function renderAgents(mount, ctx) {
           };
         });
 
-        // ── Tab: 建立全新 AID ──────────────────────────────────────────────
+        // Tab: create new AID
         function renderNew() {
           // step 1: idle — show AID input + generate button
           if (step === 1) {
@@ -1071,7 +1126,7 @@ export async function renderAgents(mount, ctx) {
           }
         }
 
-        // ── Tab: 从主私钥建立 ──────────────────────────────────────────────
+        // Tab: import from master private key
         function renderRecover() {
           body.innerHTML = `
             <p class="muted" style="margin:.75rem 0 .9rem;font-size:.85rem">${esc(t('agent.modal.recover.hint'))}</p>

@@ -98,7 +98,7 @@ pending is not a promise: it means "nobody has checked", so treat it as unknown 
 	}, d.mcpGroupObjectLocate)
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "group_object_get",
-		Description: `Get an object. Local bytes are returned when already mapped. Otherwise a2ald fetches using the stored grant and hint (or the entry author / a recently aligned member). dest is optional: omitted writes into the object sandbox and maps it. force=true skips the local hit. register=true maps dest on this AID after a successful write to dest.`,
+		Description: `Get an object. Local bytes are returned when already mapped. Otherwise a2ald fetches using the stored grant and hint (or the entry author / a recently aligned member, or explicit hint_aid for /public and /relations scoped objects). Interrupted pulls resume automatically on retry, and offline-staged attachments decrypt transparently under Offline Delegation. dest is optional: omitted writes into the object sandbox and maps it. force=true skips the local hit. register=true maps dest on this AID after a successful write to dest.`,
 	}, d.mcpGroupObjectGet)
 	mcp.AddTool(s, &mcp.Tool{
 		Name: "group_get_link",
@@ -276,6 +276,8 @@ func (d *Daemon) mcpGroupList(_ context.Context, _ *mcp.ServerSession, p *mcp.Ca
 		// Enrich with live data if the store is already open.
 		if s, oerr := d.groups.Open(aid, m.GroupID); oerr == nil {
 			item["entry_count"] = s.EntryCount()
+			item["read_cursor"] = s.ReadCursor()
+			item["unread_count"] = s.UnreadCount(aid)
 			if ts := s.LastEntryTS(); ts != 0 {
 				item["last_activity_ms"] = ts
 			}
@@ -378,6 +380,17 @@ func (d *Daemon) mcpGroupAppend(_ context.Context, _ *mcp.ServerSession, p *mcp.
 				return nil, fmt.Errorf("group_append: grant: %w", err)
 			}
 			body = mergeJSONGrant(body, grant)
+			// Group files strictly use own custodian ONLY (To="", Sources max 1), never peer inbound boxes.
+			// Pre-check body headroom (~600B) so we never start an orphaned upload whose cas_ref won't fit.
+			if len(body)+600 <= group.MaxEntryBodySize {
+				if stageRes, serr := d.stageObjectToCustodian(aid, ref, "", a2al.Address{}, 0, false); serr == nil {
+					if merged, ok := mergeJSONCASRef(body, stageRes.Ref, group.MaxEntryBodySize); ok {
+						body = merged
+					} else {
+						_, _ = d.cancelBlobUpload(context.Background(), aid, stageRes.TaskID, false)
+					}
+				}
+			}
 			if len(body) > group.MaxEntryBodySize {
 				return nil, fmt.Errorf("group_append: body %d bytes exceeds protocol limit of %d bytes; store as object and use ref instead",
 					len(body), group.MaxEntryBodySize)
@@ -461,12 +474,8 @@ func (d *Daemon) mcpGroupRead(_ context.Context, _ *mcp.ServerSession, p *mcp.Ca
 		return nil, fmt.Errorf("group_read: %w", err)
 	}
 
-	// Reading never moves the read cursor. The cursor advance rate is the one
-	// knob a consumer holds: a foreground UI keeps it at the head and so sees
-	// every entry as a fresh red dot, a busy agent lets it lag and is told
-	// once, an auditor never advances it and is never interrupted. Advancing
-	// it here would take that knob away and make the third posture
-	// inexpressible. See 房间改进计划 §310-318.
+	// Reading does not advance read_cursor; callers advance the cursor
+	// explicitly to control notification frequency.
 	entries, scannedTo, hasMore, err := s.Read(a.AfterSeq, a.Limit, filter)
 	if err != nil {
 		return nil, fmt.Errorf("group_read: %w", err)

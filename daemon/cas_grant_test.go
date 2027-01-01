@@ -96,8 +96,16 @@ func TestCASGrantAdmitsDenyDefault(t *testing.T) {
 	}
 	d.noteObjectCabinet(holder, id, cabinetChat, peer.String())
 
-	if ok, _, _ := casGetRoundtrip(t, d, holder, peer, id, ""); ok {
-		t.Fatal("empty token must not admit deny-default")
+	// a2cs stream admission is decoupled from service_tcp ACL.Default=deny so
+	// explicit single-object public/cabinet scopes work on deny-default AIDs.
+	// Per-object scope enforcement still blocks strangers with 403 and keeps
+	// service_tcp (a2s1) closed.
+	if d.decideAccess(holder, stranger, "", nil, accessService) {
+		t.Fatal("service_tcp must still enforce deny-default")
+	}
+	ok, status, _ := casGetRoundtrip(t, d, holder, stranger, id, "")
+	if !ok || status != http.StatusForbidden {
+		t.Fatalf("stranger empty token ok=%v status=%d, want admitted+403", ok, status)
 	}
 	ok, status, body := casGetRoundtrip(t, d, holder, peer, id, grant)
 	if !ok || status != 200 || body != "grant-bytes" {

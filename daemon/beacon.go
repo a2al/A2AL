@@ -197,7 +197,7 @@ func (b *beaconManager) start(ctx context.Context, agentKeysFn func() []a2al.Nod
 // the well-known address list. If so, enables the high-capacity local
 // store path (same behaviour as the operator high-capacity role in config).
 //
-// Hairpin detection and auxiliary node self-identification are intentionally separate
+// Hairpin detection and auxiliary node self-identification are separate
 // concerns: SetSelfExtIP covers v4 hairpin detection (NAT peers); this
 // function covers self-identification for both v4 and v6 GUA nodes.
 func (b *beaconManager) trySelfIdentify(addrs []net.Addr) {
@@ -550,6 +550,9 @@ func (d *Daemon) resolveFromBeacon(ctx context.Context, aid a2al.Address) (*prot
 		}
 		er, err := protocol.ParseEndpointRecord(r)
 		if err == nil {
+			if d.h != nil && d.h.Node() != nil {
+				_ = d.h.Node().LocalStorePut(key, r)
+			}
 			return &er, nil
 		}
 	}

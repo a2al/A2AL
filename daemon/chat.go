@@ -6,6 +6,7 @@ package daemon
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/chat"
+	"github.com/a2al/a2al/custody"
 	"github.com/a2al/a2al/internal/pow"
 	"github.com/a2al/a2al/protocol"
 	"golang.org/x/sync/singleflight"
@@ -72,6 +74,24 @@ func (m *chatManager) store(aid a2al.Address) (*chat.Store, error) {
 	}
 	m.open[aid] = s
 	return s, nil
+}
+
+func (m *chatManager) closeAll() {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	stores := make([]*chat.Store, 0, len(m.open))
+	for aid, s := range m.open {
+		if s != nil {
+			stores = append(stores, s)
+		}
+		delete(m.open, aid)
+	}
+	m.mu.Unlock()
+	for _, s := range stores {
+		_ = s.Close()
+	}
 }
 
 func (m *chatManager) peek(aid a2al.Address) *chat.Store {
@@ -199,6 +219,7 @@ func (d *Daemon) onChatAccept(local, remote a2al.Address, _ string, _ []byte) (b
 	case chat.StateOutPending, chat.StateInPending:
 		_ = st.SetMutual(remote)
 		d.enqueueChatWake(local, remote, false)
+		d.enqueueAsyncRoutesPush(local, remote)
 	case chat.StateMutual:
 		d.enqueueChatWake(local, remote, false)
 	}
@@ -215,6 +236,9 @@ func (d *Daemon) onChatRefuse(local, remote a2al.Address, _ string, _ []byte) (b
 		return true, EnvelopeResult{Code: protocol.EnvelopeDenied}
 	}
 	_ = st.Delete(remote)
+	if cs, err := d.custodyClientStore(local); err == nil {
+		_ = cs.DeletePeer(remote)
+	}
 	return true, EnvelopeResult{Code: protocol.EnvelopeOK}
 }
 
@@ -255,6 +279,14 @@ func (d *Daemon) onChatMsg(local, remote a2al.Address, _ string, body []byte) (b
 	if err != nil {
 		return true, EnvelopeResult{Code: protocol.EnvelopeDenied}
 	}
+	if rec.Kind == chat.KindFile && rec.Ref != ([32]byte{}) && len(m.CASRef) > 0 {
+		var ref custody.EncryptedCASRef
+		if json.Unmarshal(m.CASRef, &ref) == nil {
+			if cs, cerr := d.custodyClientStore(local); cerr == nil {
+				_ = cs.UpsertInboundBlobRef(hex.EncodeToString(rec.Ref[:]), ref)
+			}
+		}
+	}
 	if !dup {
 		d.publishChat(local, "chat.received", map[string]any{"peer": remote.String(), "epoch": rec.Epoch, "seq": rec.Seq})
 		if unreadEdge {
@@ -263,7 +295,9 @@ func (d *Daemon) onChatMsg(local, remote a2al.Address, _ string, body []byte) (b
 		if rec.Kind == chat.KindFile && rec.Ref != ([32]byte{}) {
 			d.rememberObjectRef(local, rec.Ref, rec.Grant, remote, rec.Size)
 			d.noteObjectCabinet(local, rec.Ref, cabinetChat, remote.String())
-			go d.prefetchObject(local, rec.Ref, remote)
+			if !d.syncOnly {
+				go d.prefetchObject(local, rec.Ref, remote)
+			}
 		}
 		if conflict {
 			d.enqueueLegacyUpgradeHint(local, remote)
@@ -276,7 +310,7 @@ func (d *Daemon) onChatMsg(local, remote a2al.Address, _ string, body []byte) (b
 // a pre-epoch peer that triggered an epoch=0 payload-conflict. Runs async so
 // EnvelopeConsumer never dials or blocks; never touches local DirOut or pl.next.
 func (d *Daemon) enqueueLegacyUpgradeHint(local, remote a2al.Address) {
-	if d.chats == nil || local == remote {
+	if d.syncOnly || d.chats == nil || local == remote {
 		return
 	}
 	key := local.String() + "|" + remote.String()
@@ -364,7 +398,7 @@ var chatInviteBackoff = []time.Duration{
 }
 
 func (d *Daemon) noteChatInvites(aid a2al.Address) {
-	if d.chats == nil {
+	if d.syncOnly || d.chats == nil {
 		return
 	}
 	st, err := d.chats.store(aid)

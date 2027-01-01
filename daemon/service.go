@@ -506,6 +506,9 @@ func (d *Daemon) execAgentsList() []map[string]any {
 		if e.Profile != nil {
 			m["profile"] = e.Profile
 		}
+		if d.isActiveCustodyHostAID(e.AID) {
+			m["custody_host_enabled"] = true
+		}
 		m["acl"] = redactACL(e.ACL)
 		if hbT, ok := hbSnap[e.AID]; ok {
 			m["heartbeat_seconds_ago"] = time.Since(hbT).Seconds()
@@ -551,6 +554,9 @@ func (d *Daemon) execAgentGet(ctx context.Context, aidStr string) (map[string]an
 	}
 	if e.Profile != nil {
 		out["profile"] = e.Profile
+	}
+	if d.isActiveCustodyHostAID(e.AID) {
+		out["custody_host_enabled"] = true
 	}
 	out["acl"] = redactACL(e.ACL)
 	d.heartbeatMu.Lock()
@@ -775,6 +781,9 @@ func (d *Daemon) noteActingAgent(aid a2al.Address) {
 //
 // Safe to call while holding d.regMu: this function must not take that lock.
 func (d *Daemon) touchHeartbeat(aid a2al.Address) {
+	if d.syncOnly {
+		return
+	}
 	d.heartbeatMu.Lock()
 	if d.heartbeatAt == nil {
 		d.heartbeatAt = make(map[a2al.Address]time.Time)
@@ -948,7 +957,7 @@ func (d *Daemon) execAgentPatch(aidStr string, req patchAgentReq) error {
 		return errBadAID
 	}
 	// MCP has no HTTP middleware; HTTP PATCH already touched via middleware.
-	// Must run before regMu.Lock — touchHeartbeat used to RLock and deadlocked.
+	// Must run before regMu.Lock because touchHeartbeat acquires regMu.RLock.
 	d.touchHeartbeat(aid)
 
 	var tcp string
@@ -1043,6 +1052,7 @@ type connectResult struct {
 	Tunnel    string `json:"tunnel,omitempty"`
 	Connected bool   `json:"connected"`
 	Allowed   bool   `json:"allowed"`
+	IsRelayed bool   `json:"is_relayed"`
 }
 
 func (d *Daemon) execConnect(ctx context.Context, remoteAidStr string, body connectReq) (connectResult, error) {
@@ -1073,25 +1083,29 @@ func (d *Daemon) execConnect(ctx context.Context, remoteAidStr string, body conn
 	)
 	// Acquire a pooled QUIC connection. The connection is NOT closed when the
 	// tunnel ends — it returns to the pool for reuse by subsequent calls.
-	nr := resolveNoRelay(body.DisableRelay, d.cfg.DisableRelay)
-	qc, _, err := d.connPool.acquire(ctx, local, remote, er, nr, true)
+	nr := resolveNoRelay(body.DisableRelay, d.disableRelayDefault())
+	qc, isRelayed, err := d.connPool.acquire(ctx, local, remote, er, nr, true)
 	if err != nil {
 		d.log.Warn("connect quic", "remote", remote.String(), "err", err)
-		if errors.Is(err, host.ErrRelayRequired) {
+		if errors.Is(err, host.ErrRelayRequired) || errors.Is(err, host.ErrRelayQuotaExceeded) {
 			return connectResult{}, err
 		}
 		return connectResult{}, errConnectQUIC
 	}
-	qc, _, allowed, err := d.probeServiceAdmission(ctx, local, remote, er, nr, qc, body.AccessToken)
+	orig := qc
+	qc, newRelayed, allowed, err := d.probeServiceAdmission(ctx, local, remote, er, nr, qc, body.AccessToken)
 	if err != nil {
 		if isServiceDoorErr(err) && !isAccessDeniedErr(err) {
 			return connectResult{}, err
 		}
 		return connectResult{}, errConnectQUIC
 	}
+	if qc != orig {
+		isRelayed = newRelayed
+	}
 	if !allowed {
 		d.log.Debug("connect quic ok, service denied", "local_aid", local.String(), "remote_aid", remote.String())
-		return connectResult{Connected: true, Allowed: false}, nil
+		return connectResult{Connected: true, Allowed: false, IsRelayed: isRelayed}, nil
 	}
 	d.log.Debug("connect quic ok", "local_aid", local.String(), "remote_aid", remote.String())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1120,7 +1134,7 @@ func (d *Daemon) execConnect(ctx context.Context, remoteAidStr string, body conn
 		bridgeTCPQUICStream(qs, tcpConn, nil, nil, nil)
 		d.log.Debug("tunnel bridge done", "local_aid", local.String(), "remote_aid", remote.String())
 	}()
-	return connectResult{Tunnel: ln.Addr().String(), Connected: true, Allowed: true}, nil
+	return connectResult{Tunnel: ln.Addr().String(), Connected: true, Allowed: true, IsRelayed: isRelayed}, nil
 }
 
 // execMailboxSend delivers one mailbox message and returns its message_id, the
@@ -1152,11 +1166,13 @@ func (d *Daemon) execMailboxSend(ctx context.Context, localAidStr, recipientStr 
 
 	// L1: existing live QUIC connection — best-effort zero-latency delivery.
 	// L3 always runs regardless of L1 outcome to guarantee DHT persistence.
-	if conn := d.connPool.getLive(aid, recipient); conn != nil {
+	if conn := d.connPool.getLiveFor(aid, recipient, d.disableRelayDefault()); conn != nil {
 		_ = d.sendMailboxQuic(ctx, conn, msgID, sr)
 	}
 
-	// L2: background ICE dial + concurrent delivery attempt.
+	// L2: background ICE dial + concurrent delivery attempt (direct-only:
+	// L3 DHT STORE already guarantees delivery, so speculative warm-up must
+	// never silently allocate a TURN relay).
 	// connPool.acquire uses context.WithoutCancel internally (singleflight semantics),
 	// so we must not block the caller on it. Instead we race it against L3:
 	//   - L3 (DHT STORE) fires immediately and provides the reliability guarantee.
@@ -1170,7 +1186,7 @@ func (d *Daemon) execMailboxSend(ctx context.Context, localAidStr, recipientStr 
 		}
 		warmCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		conn, _, err := d.connPool.acquire(warmCtx, aid, recipient, er, false, false)
+		conn, _, err := d.connPool.acquire(warmCtx, aid, recipient, er, true, false)
 		if err == nil {
 			_ = d.sendMailboxQuic(warmCtx, conn, msgID, sr)
 		}

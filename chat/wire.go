@@ -41,17 +41,18 @@ type Pull struct {
 }
 
 type Msg struct {
-	Epoch  uint64 `json:"epoch,omitempty"`
-	Seq    uint64 `json:"seq"`
-	TS     int64  `json:"ts"`
-	K      string `json:"k"`
-	Body   string `json:"body,omitempty"`
-	Ref    string `json:"ref,omitempty"`
-	Name   string `json:"name,omitempty"`
-	Size   int64  `json:"size,omitempty"`
-	Author string `json:"author,omitempty"`
-	Grant  string `json:"grant,omitempty"`
-	Sig    string `json:"sig,omitempty"`
+	Epoch  uint64          `json:"epoch,omitempty"`
+	Seq    uint64          `json:"seq"`
+	TS     int64           `json:"ts"`
+	K      string          `json:"k"`
+	Body   string          `json:"body,omitempty"`
+	Ref    string          `json:"ref,omitempty"`
+	Name   string          `json:"name,omitempty"`
+	Size   int64           `json:"size,omitempty"`
+	Author string          `json:"author,omitempty"`
+	Grant  string          `json:"grant,omitempty"`
+	Sig    string          `json:"sig,omitempty"`
+	CASRef json.RawMessage `json:"cas_ref,omitempty"`
 }
 
 func EncodeInvite(inv Invite) ([]byte, error) {

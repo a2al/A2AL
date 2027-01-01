@@ -122,18 +122,18 @@ func (t *FakePunchTransport) Bind(node *Node) {
 // InjectReceived on the remote node (from = self.selfAddr, simulating a QUIC
 // stream receive on the remote side).  Returns ok=true on success, ok=false
 // when the remote is not registered (triggers UDP fallback in the caller).
-func (t *FakePunchTransport) SendTo(_ context.Context, nodeID a2al.NodeID, msg []byte) (bool, error) {
+func (t *FakePunchTransport) SendTo(_ context.Context, nodeID a2al.NodeID, msg []byte) (bool, uint64, error) {
 	t.network.mu.Lock()
 	remote, ok := t.network.peers[nodeID]
 	t.network.mu.Unlock()
 	if !ok || remote.node == nil {
-		return false, nil
+		return false, 0, nil
 	}
 	// Deliver synchronously: the remote's InjectReceived processes the message
 	// inline (same goroutine).  This is safe because InjectReceived is
 	// re-entrant and does not hold any Node-level locks.
 	remote.node.InjectReceived(msg, t.selfAddr)
-	return true, nil
+	return true, 1, nil
 }
 
 // Punch implements dht.PunchTransport.
@@ -194,4 +194,4 @@ func (t *FakePunchTransport) HasConn(nodeID a2al.NodeID) bool {
 
 // InvalidateConn implements dht.PunchTransport.
 // FakePunchTransport has no real connection pool; this is a no-op.
-func (t *FakePunchTransport) InvalidateConn(_ a2al.NodeID) {}
+func (t *FakePunchTransport) InvalidateConn(_ a2al.NodeID, _ uint64) {}

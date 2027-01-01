@@ -27,6 +27,7 @@ package host
 //	0x07  KeysDone             dialer  → acceptor  a2s1: no more keys; remainder is business bytes
 //	0x08  EnvelopeStream       acceptor → dialer   empty: peer accepts a2en envelope RPC
 //	0x09  BidirectionalStreams dialer  → acceptor  empty: dialer accepts reverse whitelisted protocol streams
+//	0x0A  CustodyStream        acceptor → dialer   empty: peer accepts a2cb blind custody RPC
 //
 // Unknown message types are skipped by consuming the declared length, ensuring
 // forward compatibility without a new magic number.
@@ -45,15 +46,16 @@ import (
 )
 
 const (
-	ctrlMsgObservedAddr   uint8 = 0x01 // acceptor → dialer
-	ctrlMsgAgentInfoHint  uint8 = 0x02 // dialer → acceptor
-	ctrlMsgAgentInfo      uint8 = 0x03 // acceptor → dialer
-	ctrlMsgAccessToken    uint8 = 0x04 // dialer → acceptor (a2s1 key)
-	ctrlMsgAccessResult   uint8 = 0x05 // acceptor → dialer (a2s1 result)
-	ctrlMsgServiceStream  uint8 = 0x06 // acceptor → dialer (Stream 0 capability)
+	ctrlMsgObservedAddr         uint8 = 0x01 // acceptor → dialer
+	ctrlMsgAgentInfoHint        uint8 = 0x02 // dialer → acceptor
+	ctrlMsgAgentInfo            uint8 = 0x03 // acceptor → dialer
+	ctrlMsgAccessToken          uint8 = 0x04 // dialer → acceptor (a2s1 key)
+	ctrlMsgAccessResult         uint8 = 0x05 // acceptor → dialer (a2s1 result)
+	ctrlMsgServiceStream        uint8 = 0x06 // acceptor → dialer (Stream 0 capability)
 	ctrlMsgKeysDone             uint8 = 0x07 // dialer → acceptor (a2s1 keys finished)
 	ctrlMsgEnvelopeStream       uint8 = 0x08 // acceptor → dialer (a2en capability)
 	ctrlMsgBidirectionalStreams uint8 = 0x09 // dialer → acceptor (reverse whitelisted stream capability)
+	ctrlMsgCustodyStream        uint8 = 0x0A // acceptor → dialer (a2cb capability)
 
 	maxAccessToken = 256
 
@@ -143,6 +145,7 @@ func sendAcceptorMsgs(w io.WriteCloser, remoteAddr net.Addr, localRecs []protoco
 	// Capability: extra payload bytes (if any) are ignored by this version.
 	_ = writeCtrlMsg(w, ctrlMsgServiceStream, nil)
 	_ = writeCtrlMsg(w, ctrlMsgEnvelopeStream, nil)
+	_ = writeCtrlMsg(w, ctrlMsgCustodyStream, nil)
 
 	return w.Close() // FIN: no more acceptor messages
 }
@@ -204,6 +207,8 @@ func readAcceptorMsgs(r io.Reader) (observedWire []byte, records []protocol.Sign
 			caps.Service = true
 		case ctrlMsgEnvelopeStream:
 			caps.Envelope = true
+		case ctrlMsgCustodyStream:
+			caps.Custody = true
 		}
 		// Unknown types: consumed, skipped.
 	}
@@ -212,4 +217,5 @@ func readAcceptorMsgs(r io.Reader) (observedWire []byte, records []protocol.Sign
 type peerStreamCaps struct {
 	Service  bool
 	Envelope bool
+	Custody  bool
 }

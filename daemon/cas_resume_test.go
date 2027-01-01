@@ -65,18 +65,25 @@ func TestCASSingleflight_DedupsConcurrentPullsAndMapsAllAIDs(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	errs := make([]error, 2)
-	wg.Add(2)
+	errs := make([]error, 3)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		_, _, errs[0] = d.ensureObjectLocal(context.Background(), a, id, remote, false, false, "")
 	}()
 	<-started
+	// Same-AID concurrent waiter shares the singleflight result directly.
 	go func() {
 		defer wg.Done()
-		_, _, errs[1] = d.ensureObjectLocal(context.Background(), b, id, remote, false, false, "")
+		_, _, errs[1] = d.ensureObjectLocal(context.Background(), a, id, remote, false, false, "")
 	}()
-	// Give b time to attach as a waiter on the in-flight pull.
+	// Distinct-AID waiter serializes behind the active writer (maxActive==1)
+	// and proves its own fetch/auth instead of inheriting a's authorization.
+	go func() {
+		defer wg.Done()
+		_, _, errs[2] = d.ensureObjectLocal(context.Background(), b, id, remote, false, false, "")
+	}()
+	// Give waiters time to attach to the in-flight pull.
 	time.Sleep(40 * time.Millisecond)
 	close(release)
 	wg.Wait()
@@ -86,8 +93,8 @@ func TestCASSingleflight_DedupsConcurrentPullsAndMapsAllAIDs(t *testing.T) {
 			t.Fatalf("caller %d err=%v", i, err)
 		}
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("remote fetch calls=%d want 1", calls.Load())
+	if calls.Load() != 2 {
+		t.Fatalf("remote fetch calls=%d want 2 (1 shared for a, 1 separate auth for b)", calls.Load())
 	}
 	if maxActive.Load() != 1 {
 		t.Fatalf("max concurrent writers=%d want 1", maxActive.Load())
@@ -380,8 +387,8 @@ type failAfterWriter struct {
 	written int
 }
 
-func (f *failAfterWriter) Header() http.Header  { return f.hdr }
-func (f *failAfterWriter) WriteHeader(int)      {}
+func (f *failAfterWriter) Header() http.Header { return f.hdr }
+func (f *failAfterWriter) WriteHeader(int)     {}
 func (f *failAfterWriter) Write(p []byte) (int, error) {
 	if f.written >= f.limit {
 		return 0, errors.New("broken pipe")

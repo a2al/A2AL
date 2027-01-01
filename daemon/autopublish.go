@@ -141,6 +141,12 @@ func (d *Daemon) agentAliveForRepublish(e *registry.Entry) bool {
 			return true
 		}
 	}
+	// A registered agent pinned as this daemon's active custody host_aid is
+	// served directly by a2ald and needs no service_tcp or external heartbeat
+	// to stay published (stale-record zero sentinel above still halts it on migration).
+	if d.isActiveCustodyHostAID(e.AID) {
+		return true
+	}
 	// No service_tcp means the agent manages its own public reachability (e.g. public URL).
 	// In that case heartbeat is the only liveness signal — TCP probe is not applicable.
 	if e.ServiceTCP == "" {
@@ -323,6 +329,7 @@ func (d *Daemon) republishRegisteredAgents(ctx context.Context) {
 	d.regMu.RUnlock()
 	for _, e := range agents {
 		d.tryRepublishAgent(ctx, e.AID)
+		d.tryInitialPublishCustodyHost(ctx, e.AID)
 	}
 }
 
@@ -332,7 +339,7 @@ func (d *Daemon) republishRegisteredAgents(ctx context.Context) {
 // refreshed regardless of whether the local endpoint appears to have changed.
 //
 // Before publishing it relaxes per-peer health throttles so recovery probes
-// can reach previously-throttled peers within healthRelaxCap.  For NAT nodes
+// can reach throttled peers within healthRelaxCap.  For NAT nodes
 // it also waits up to signalReadyTimeout for a Signal hub to connect, so the
 // published record includes live Signal URLs.  If no hub connects in time the
 // publish proceeds and pendingSignalRepublish is set; flush() will republish
@@ -434,11 +441,54 @@ func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
 	if !d.agentAliveForRepublish(e) {
 		return
 	}
-	publishEP := d.h.PublishEndpointForAgent
-	if d.testPublishEndpointForAgent != nil {
-		publishEP = d.testPublishEndpointForAgent
+	d.publishAgentSeqAndServices(ctx, aid, e.Seq+1, unlock)
+}
+
+// tryInitialPublishCustodyHost performs a fail-closed background 0→1 endpoint
+// publish strictly for a registered Agent AID whose Offline Post hosting is
+// enabled (host.json enabled=true) yet still at e.Seq==0 (e.g. the one-shot
+// async execAgentPublish at enable time failed during bootstrap or outage).
+//
+// Invariants (by design):
+//   - tryRepublishAgent keeps its strict e.Seq==0 -> return contract so
+//     touchHeartbeat and ordinary unpublished Agents can never leak to DHT.
+//   - Unlike execAgentPublish, this background path never calls touchHeartbeat
+//     (no fake liveness, no accidental group align) and never steals
+//     networkSeq+1 on ErrStaleRecord (sets the migration zero sentinel instead).
+func (d *Daemon) tryInitialPublishCustodyHost(ctx context.Context, aid a2al.Address) {
+	if aid == (a2al.Address{}) || aid == d.nodeAddr || !d.isActiveCustodyHostAID(aid) {
+		return
 	}
-	nextSeq := e.Seq + 1
+	mu := d.agentPubLock(aid)
+	if !mu.TryLock() {
+		return
+	}
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			mu.Unlock()
+		}
+	}
+	defer unlock()
+
+	d.regMu.RLock()
+	e := d.reg.Get(aid)
+	d.regMu.RUnlock()
+	if e == nil || e.Seq != 0 {
+		return
+	}
+	if d.aidMigratedSentinel(aid) || !d.isActiveCustodyHostAID(aid) {
+		return
+	}
+	d.publishAgentSeqAndServices(ctx, aid, e.Seq+1, unlock)
+}
+
+func (d *Daemon) publishAgentSeqAndServices(ctx context.Context, aid a2al.Address, nextSeq uint64, unlock func()) {
+	publishEP := d.testPublishEndpointForAgent
+	if publishEP == nil {
+		publishEP = d.h.PublishEndpointForAgent
+	}
 	if err := publishEP(ctx, aid, nextSeq, endpointRecordTTL); err != nil {
 		if errors.Is(err, dht.ErrStaleRecord) {
 			// Network has a higher seq: another node has taken over publishing for this agent.
@@ -450,6 +500,9 @@ func (d *Daemon) tryRepublishAgent(ctx context.Context, aid a2al.Address) {
 			}
 			d.heartbeatAt[aid] = time.Time{}
 			d.heartbeatMu.Unlock()
+			if d.h != nil && d.h.Node() != nil {
+				d.h.Node().RemoveRepSetsForPublisher(a2al.NodeIDFromAddress(aid))
+			}
 			if d.log != nil {
 				d.log.Info("agent auto-republish stopped: stale record, agent may have migrated", "aid", aid.String())
 			}
@@ -545,6 +598,7 @@ func (d *Daemon) runPeriodicRepublish(ctx context.Context) {
 	defer agCancel()
 	for _, e := range agents {
 		d.tryRepublishAgent(agCtx, e.AID)
+		d.tryInitialPublishCustodyHost(agCtx, e.AID)
 	}
 
 	// Refresh supplemental bootstrap addresses and push locally-published records.
@@ -574,15 +628,41 @@ func (d *Daemon) initialAutoPublish(ctx context.Context) {
 		// whose state file was lost), republish at networkSeq+1 immediately so
 		// our record is accepted without waiting for the old TTL to expire.
 		go d.recoverSeqFromNetwork(ctx)
+	} else {
+		// Still capture fingerprint so endpoint-change detection works after user enables auto_publish.
+		pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		ep, err := d.buildEndpointPayload(pctx)
+		cancel()
+		if err == nil {
+			d.publishMetaMu.Lock()
+			d.lastEndpointsFP = endpointPayloadFingerprint(ep)
+			d.publishMetaMu.Unlock()
+		}
+	}
 
-		// Republish agent services ~60 s after startup so gateway agents
-		// (service_tcp reachable) recover without waiting for the first
-		// periodic tick (30 min). Self-service agents still require a fresh
-		// heartbeat before republish — no change in that behaviour.
-		// Each agent gets a random cold-start jitter (0–30 s) to spread
-		// publish traffic and avoid simultaneous bursts on restart.
+	// Republish agent services ~60 s after startup so gateway agents
+	// (service_tcp reachable) and active Offline Post agents recover without
+	// waiting for the first periodic tick (30 min), regardless of whether the
+	// node AID itself has auto_publish enabled. Self-service agents still
+	// require a fresh heartbeat before republish — no change in that behaviour.
+	// Each agent gets a random cold-start jitter (0–30 s) to spread
+	// publish traffic and avoid simultaneous bursts on restart.
+	if d.reg != nil {
+		// Record the causal gate AFTER runBootstrapChain and initial node
+		// publish/probe have completed. Pre-bootstrap cold-start heartbeats
+		// have agentLastPublish <= startupGate and still get a warm-DHT
+		// republish here; post-bootstrap publishes (e.g. endpointWatch firing
+		// republishRegisteredAgents at t+60s) have agentLastPublish > startupGate
+		// and are not redundantly republished seconds later.
+		startupGate := time.Now()
 		go func() {
-			t := time.NewTimer(60 * time.Second)
+			delay := 60 * time.Second
+			jitterMax := 30 * time.Second
+			if d.testAgentStartupDelay > 0 {
+				delay = d.testAgentStartupDelay
+				jitterMax = 0
+			}
+			t := time.NewTimer(delay)
 			defer t.Stop()
 			select {
 			case <-ctx.Done():
@@ -595,29 +675,40 @@ func (d *Daemon) initialAutoPublish(ctx context.Context) {
 			for _, e := range agents {
 				e := e
 				go func() {
-					jitter := time.Duration(mrand.Int63n(int64(30 * time.Second)))
-					jt := time.NewTimer(jitter)
-					defer jt.Stop()
-					select {
-					case <-ctx.Done():
-						return
-					case <-jt.C:
+					if jitterMax > 0 {
+						jitter := time.Duration(mrand.Int63n(int64(jitterMax)))
+						jt := time.NewTimer(jitter)
+						defer jt.Stop()
+						select {
+						case <-ctx.Done():
+							return
+						case <-jt.C:
+						}
 					}
-					d.tryRepublishAgent(ctx, e.AID)
+					d.publishMetaMu.Lock()
+					lastPub := d.agentLastPublish[e.AID]
+					d.publishMetaMu.Unlock()
+					if lastPub.IsZero() || !lastPub.After(startupGate) {
+						d.tryRepublishAgent(ctx, e.AID)
+					}
+					d.tryInitialPublishCustodyHost(ctx, e.AID)
 				}()
 			}
 		}()
-	} else {
-		// Still capture fingerprint so endpoint-change detection works after user enables auto_publish.
-		pctx, cancel := context.WithTimeout(ctx, 45*time.Second)
-		ep, err := d.h.BuildEndpointPayload(pctx)
-		cancel()
-		if err == nil {
-			d.publishMetaMu.Lock()
-			d.lastEndpointsFP = endpointPayloadFingerprint(ep)
-			d.publishMetaMu.Unlock()
-		}
 	}
+
+	// Cold-start custody catch-up: once local bootstrap settles, pull any
+	// pending sealed envelopes from own bound custodians (no-op when none bound).
+	go func() {
+		t := time.NewTimer(5 * time.Second)
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		d.syncAllActiveCustodians()
+	}()
 }
 
 // recoverSeqFromNetwork resolves the node's own AID from the DHT and, if the
@@ -740,6 +831,7 @@ func (d *Daemon) autoPublishMainLoop(ctx context.Context) {
 				if d.forcePublishNodeOnce(rCtx) || !d.cfg.AutoPublish {
 					d.republishRegisteredAgents(rCtx)
 					d.wakeUnsentChats()
+					d.syncAllActiveCustodians()
 				}
 			}()
 		}
@@ -756,7 +848,7 @@ func (d *Daemon) autoPublishMainLoop(ctx context.Context) {
 //
 // Skipped when the local node has a direct public WAN binding: NAT mappings do
 // not apply and observed_addr changes are handled by netchange.go instead.
-// Errors are intentionally ignored: this is best-effort keep-alive.
+// Errors are ignored; this is best-effort keep-alive.
 func (d *Daemon) runAnchorKeepalive(ctx context.Context) {
 	if d.h.Sense().IsBindPublic() {
 		return

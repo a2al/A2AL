@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/a2al/a2al"
+	"github.com/a2al/a2al/host"
 	"github.com/a2al/a2al/protocol"
 	"github.com/quic-go/quic-go"
 )
@@ -401,5 +402,202 @@ func TestConnPool_onLiveOnCacheNotOnHit(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatalf("replacement insert onLive=%d want 2", n)
+	}
+}
+
+func TestConnPool_BackoffAccumulatesAcrossExpiryAndResetsOnSuccess(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	var dials int
+	shouldSucceed := false
+	p := newModeAConnPool(func(context.Context, a2al.Address, a2al.Address, *protocol.EndpointRecord, bool, bool) (quic.Connection, bool, error) {
+		dials++
+		if shouldSucceed {
+			return newStubConn(), false, nil
+		}
+		return nil, false, errors.New("dial fail")
+	}, slog.Default())
+	p.nowFn = func() time.Time { return now }
+
+	local := testAID(t, "d1")
+	remote := testAID(t, "d2")
+
+	wantWindows := []time.Duration{
+		15 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
+		2 * time.Minute,
+		4 * time.Minute,
+		5 * time.Minute,
+	}
+	for i, wantWin := range wantWindows {
+		wantCount := i + 1
+		if _, _, err := p.acquire(context.Background(), local, remote, nil, false, false); err == nil {
+			t.Fatalf("attempt %d: want dial error", wantCount)
+		}
+		if dials != wantCount {
+			t.Fatalf("attempt %d: dials=%d want %d", wantCount, dials, wantCount)
+		}
+		if got := p.failCountInBackoff(local, remote, false); got != wantCount {
+			t.Fatalf("attempt %d: failCountInBackoff=%d want %d", wantCount, got, wantCount)
+		}
+		if !p.inBackoff(local, remote, false) {
+			t.Fatalf("attempt %d: want inBackoff=true", wantCount)
+		}
+		// (local, remote, noRelay=true) must remain isolated from noRelay=false backoff.
+		if p.inBackoff(local, remote, true) {
+			t.Fatalf("attempt %d: noRelay=true must stay isolated from noRelay=false backoff", wantCount)
+		}
+
+		// Just before the window ends: auto acquire must be gated without dialing.
+		now = now.Add(wantWin - time.Second)
+		if _, _, err := p.acquire(context.Background(), local, remote, nil, false, false); err == nil || !strings.Contains(err.Error(), "backoff") {
+			t.Fatalf("attempt %d before expiry: want backoff error, got %v", wantCount, err)
+		}
+		if dials != wantCount {
+			t.Fatalf("attempt %d before expiry: auto dialed during backoff (dials=%d)", wantCount, dials)
+		}
+
+		// Exactly at window expiry: failCountInBackoff reports 0, while entry stays
+		// in pool so the next failed dial escalates failCount instead of restarting at 1.
+		now = now.Add(time.Second)
+		if got := p.failCountInBackoff(local, remote, false); got != 0 {
+			t.Fatalf("attempt %d at expiry: failCountInBackoff=%d want 0", wantCount, got)
+		}
+		if p.inBackoff(local, remote, false) {
+			t.Fatalf("attempt %d at expiry: want inBackoff=false", wantCount)
+		}
+	}
+
+	// Trigger one more auto failure so we are actively inside a 5m backoff window,
+	// then verify a failed user=true dial bypasses backoff WITHOUT wiping failCount.
+	if _, _, err := p.acquire(context.Background(), local, remote, nil, false, false); err == nil {
+		t.Fatal("want dial error")
+	}
+	wantDials := len(wantWindows) + 1
+	if got := p.failCountInBackoff(local, remote, false); got != wantDials {
+		t.Fatalf("before user dial: failCountInBackoff=%d want %d", got, wantDials)
+	}
+	if _, _, err := p.acquire(context.Background(), local, remote, nil, false, true); err == nil {
+		t.Fatal("want user dial error")
+	}
+	if got := p.failCountInBackoff(local, remote, false); got != wantDials {
+		t.Fatalf("failed user dial wiped background failCount: got %d want %d", got, wantDials)
+	}
+
+	// Succeeding dial (user=true) caches live conn and clears backoff state completely.
+	shouldSucceed = true
+	conn, _, err := p.acquire(context.Background(), local, remote, nil, false, true)
+	if err != nil || conn == nil {
+		t.Fatalf("succeeding user dial failed: conn=%v err=%v", conn, err)
+	}
+	if p.inBackoff(local, remote, false) || p.failCountInBackoff(local, remote, false) != 0 {
+		t.Fatal("succeeding dial must clear backoff")
+	}
+}
+
+func TestConnPool_InFlightFailureAfterClearDoesNotWriteBackoffOrObserve(t *testing.T) {
+	runCase := func(t *testing.T, name string, clearFn func(p *modeAConnPool, remote a2al.Address)) {
+		t.Helper()
+		dialStarted := make(chan struct{})
+		releaseDial := make(chan struct{})
+		var onFailCalls int
+
+		p := newModeAConnPool(func(context.Context, a2al.Address, a2al.Address, *protocol.EndpointRecord, bool, bool) (quic.Connection, bool, error) {
+			close(dialStarted)
+			<-releaseDial
+			return nil, false, host.ErrNoAgent
+		}, slog.Default())
+		p.setOnDialFail(func(a2al.Address, error, time.Time) {
+			onFailCalls++
+		})
+
+		local := testAID(t, "e1")
+		remote := testAID(t, "e2")
+
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := p.acquire(context.Background(), local, remote, nil, false, false)
+			done <- err
+		}()
+
+		<-dialStarted
+		clearFn(p, remote)
+		close(releaseDial)
+
+		if err := <-done; !errors.Is(err, host.ErrNoAgent) {
+			t.Fatalf("%s: want ErrNoAgent returned to caller, got %v", name, err)
+		}
+		if p.inBackoff(local, remote, false) {
+			t.Fatalf("%s: stale in-flight dial failure must not write backoff", name)
+		}
+		if onFailCalls != 0 {
+			t.Fatalf("%s: stale in-flight dial failure must not invoke onDialFail, got %d", name, onFailCalls)
+		}
+		p.mu.Lock()
+		inFlightLen := len(p.inFlight)
+		clearGenLen := len(p.clearGen)
+		p.mu.Unlock()
+		if inFlightLen != 0 || clearGenLen != 0 {
+			t.Fatalf("%s: leaked tracking maps: inFlight=%d clearGen=%d", name, inFlightLen, clearGenLen)
+		}
+
+		// A fresh dial starting AFTER the clear must still write backoff and call onDialFail.
+		p.dial = func(context.Context, a2al.Address, a2al.Address, *protocol.EndpointRecord, bool, bool) (quic.Connection, bool, error) {
+			return nil, false, host.ErrNoAgent
+		}
+		if _, _, err := p.acquire(context.Background(), local, remote, nil, false, false); !errors.Is(err, host.ErrNoAgent) {
+			t.Fatalf("%s: fresh dial err=%v want ErrNoAgent", name, err)
+		}
+		if !p.inBackoff(local, remote, false) || onFailCalls != 1 {
+			t.Fatalf("%s: fresh dial must record backoff and invoke onDialFail (inBackoff=%v onFail=%d)",
+				name, p.inBackoff(local, remote, false), onFailCalls)
+		}
+	}
+
+	t.Run("clearBackoffFor", func(t *testing.T) {
+		runCase(t, "clearBackoffFor", func(p *modeAConnPool, remote a2al.Address) {
+			p.clearBackoffFor(remote)
+		})
+	})
+	t.Run("ClearBackoffs", func(t *testing.T) {
+		runCase(t, "ClearBackoffs", func(p *modeAConnPool, _ a2al.Address) {
+			p.ClearBackoffs()
+		})
+	})
+}
+
+func TestPeerObs_LateDialFailDoesNotOverwriteFresherPathLive(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0)
+	b := newPeerObsBook()
+	b.nowFn = func() time.Time { return now }
+	remote := testAID(t, "f1")
+
+	// Dial starts at t0.
+	dialStartedAt := now
+	// At t0+2s, an inbound/live path is observed.
+	now = now.Add(2 * time.Second)
+	b.observePathLive(remote)
+
+	// At t0+5s, the dial started at t0 fails with ErrNoAgent -> must be ignored!
+	now = now.Add(3 * time.Second)
+	b.observeDialFailAt(remote, host.ErrNoAgent, dialStartedAt)
+
+	if b.hasRecentAbsentSignal(remote) {
+		t.Fatal("stale dial failure started before pathLive must not mark absent signal")
+	}
+	b.mu.Lock()
+	ent := b.peers[remote]
+	staleFailSet := !ent.lastDialFailAt.IsZero() || !ent.lastNoAgentAt.IsZero()
+	b.mu.Unlock()
+	if staleFailSet {
+		t.Fatalf("stale dial failure overwrote peerObs after pathLive: %+v", ent)
+	}
+
+	// A dial started AFTER pathLive (t0+3s > t0+2s) failing at t0+6s MUST be recorded.
+	freshStart := now.Add(-2 * time.Second) // t0+3s
+	now = now.Add(time.Second)              // t0+6s
+	b.observeDialFailAt(remote, host.ErrNoAgent, freshStart)
+	if !b.hasRecentAbsentSignal(remote) {
+		t.Fatal("fresh dial failure after pathLive must record ErrNoAgent")
 	}
 }

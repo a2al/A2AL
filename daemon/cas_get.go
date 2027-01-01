@@ -7,19 +7,44 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/a2al/a2al"
+	"github.com/a2al/a2al/custody"
 	"github.com/a2al/a2al/group"
+	"github.com/a2al/a2al/host"
+	"github.com/a2al/a2al/protocol"
 )
 
 const casPrefetchMax = 32 << 20
 
 var errCASNoLive = errors.New("cas: no live path")
+
+type casGetOpts struct {
+	force         bool
+	liveOnly      bool  // background prefetch: reuse direct live conn ONLY, never dial
+	directOnly    bool  // foreground direct_only=1: direct live conn or DisableRelay direct dial, never TURN
+	maxBytes      int64 // >0: reject with errCASMaxBytesExceeded (413) if object size exceeds maxBytes
+	tokenOverride string
+}
+
+func parseOptionalBoolQuery(raw string) (val bool, ok bool) {
+	raw = strings.TrimSpace(raw)
+	switch {
+	case raw == "", raw == "0", strings.EqualFold(raw, "false"):
+		return false, true
+	case raw == "1", strings.EqualFold(raw, "true"):
+		return true, true
+	default:
+		return false, false
+	}
+}
 
 func (d *Daemon) handleAgentCASGet(w http.ResponseWriter, r *http.Request) {
 	aid, err := a2al.ParseAddress(r.PathValue("aid"))
@@ -36,17 +61,51 @@ func (d *Daemon) handleAgentCASGet(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"bad object_id"}`, http.StatusBadRequest)
 		return
 	}
+	q := r.URL.Query()
 	var hint a2al.Address
-	if h := strings.TrimSpace(r.URL.Query().Get("hint")); h != "" {
+	if h := strings.TrimSpace(q.Get("hint")); h != "" {
 		hint, err = a2al.ParseAddress(h)
 		if err != nil {
 			http.Error(w, `{"error":"bad hint"}`, http.StatusBadRequest)
 			return
 		}
 	}
-	force := r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
-	if _, _, err := d.ensureObjectLocal(r.Context(), aid, id, hint, force, false, ""); err != nil {
-		writeJSONStatus(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+	force := q.Get("force") == "1" || strings.EqualFold(q.Get("force"), "true")
+	directOnly, ok := parseOptionalBoolQuery(q.Get("direct_only"))
+	if !ok {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad direct_only"})
+		return
+	}
+	var maxBytes int64
+	if rawMax := strings.TrimSpace(q.Get("max_bytes")); rawMax != "" {
+		v, perr := strconv.ParseInt(rawMax, 10, 64)
+		if perr != nil || v <= 0 {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad max_bytes"})
+			return
+		}
+		maxBytes = v
+	}
+
+	opts := casGetOpts{
+		force:      force,
+		directOnly: directOnly,
+		maxBytes:   maxBytes,
+	}
+	if _, _, err := d.ensureObjectLocalOpts(r.Context(), aid, id, hint, opts); err != nil {
+		switch {
+		case errors.Is(err, errCASMaxBytesExceeded):
+			writeJSONStatus(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "max_bytes_exceeded"})
+		case errors.Is(err, host.ErrRelayRequired):
+			writeJSONStatus(w, http.StatusPreconditionFailed, map[string]string{"error": "relay_required"})
+		case errors.Is(err, host.ErrRelayQuotaExceeded):
+			writeJSONStatus(w, http.StatusPaymentRequired, map[string]string{"error": "relay_quota_exceeded"})
+		case errors.Is(err, errCASForbidden) || isAccessDeniedErr(err):
+			writeJSONStatus(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		case errors.Is(err, errCASObjectNotFound):
+			writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "object not found"})
+		default:
+			writeJSONStatus(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	d.serveCASFile(w, r, aid, id)
@@ -58,8 +117,10 @@ type casFlight struct {
 	canceled bool
 	cancel   context.CancelFunc
 
-	ownerAID a2al.Address
-	liveOnly bool
+	ownerAID   a2al.Address
+	liveOnly   bool
+	directOnly bool
+	maxBytes   int64
 
 	dest string
 	size int64
@@ -67,25 +128,49 @@ type casFlight struct {
 }
 
 func (d *Daemon) ensureObjectLocal(ctx context.Context, aid a2al.Address, id [32]byte, hint a2al.Address, force, liveOnly bool, tokenOverride string) (string, int64, error) {
-	if !force {
+	return d.ensureObjectLocalOpts(ctx, aid, id, hint, casGetOpts{
+		force:         force,
+		liveOnly:      liveOnly,
+		tokenOverride: tokenOverride,
+	})
+}
+
+func (d *Daemon) ensureObjectLocalOpts(ctx context.Context, aid a2al.Address, id [32]byte, hint a2al.Address, opts casGetOpts) (string, int64, error) {
+	if !opts.force {
 		if p, sz, ok := d.lookupLocalObject(aid, id); ok {
+			if opts.maxBytes > 0 && sz > opts.maxBytes {
+				return "", sz, errCASMaxBytesExceeded
+			}
 			d.noteLocalCASRedeem(aid, id, hint)
 			return p, sz, nil
 		}
 	}
 	rec, _ := d.casRec(aid, id)
-	token := strings.TrimSpace(tokenOverride)
+	if opts.maxBytes > 0 && rec.Size > opts.maxBytes {
+		return "", rec.Size, errCASMaxBytesExceeded
+	}
+	token := strings.TrimSpace(opts.tokenOverride)
 	if token == "" {
 		token = rec.Grant
 	}
 	holders := d.casHintHolders(aid, id, hint)
-	if len(holders) == 0 {
+	hasBlobRef := !opts.liveOnly && d.aidHasBlobRef(aid, id)
+	if len(holders) == 0 && !hasBlobRef {
 		return "", 0, errors.New("cas: no holder known")
 	}
-	// Fast local-sibling shortcut when !force (no disk write needed).
-	if !force {
+	// Local-sibling fast path when !force, gated by the holder's object authorization.
+	if !opts.force {
 		for _, h := range holders {
+			if !d.casLocalHolder(h) {
+				continue
+			}
 			if p, sz, ok := d.lookupLocalObject(h, id); ok {
+				if !d.casObjectAllowed(h, aid, token, nil, id) {
+					continue
+				}
+				if opts.maxBytes > 0 && sz > opts.maxBytes {
+					return "", sz, errCASMaxBytesExceeded
+				}
 				if err := d.mapObject(aid, id, p, sz); err != nil {
 					return "", 0, err
 				}
@@ -100,7 +185,7 @@ func (d *Daemon) ensureObjectLocal(ctx context.Context, aid a2al.Address, id [32
 		return "", 0, err
 	}
 
-	dest, size, err := d.runCASFlight(ctx, aid, id, dest, holders, token, rec.Grant, force, liveOnly)
+	dest, size, err := d.runCASFlight(ctx, aid, id, dest, holders, token, rec.Grant, opts)
 	if err != nil {
 		return "", 0, err
 	}
@@ -110,12 +195,10 @@ func (d *Daemon) ensureObjectLocal(ctx context.Context, aid a2al.Address, id [32
 	return dest, size, nil
 }
 
-// runCASFlight ensures at most one active writer per content-addressed object
-// id across all local AIDs. Waiters are reference-counted so an individual
-// caller's timeout (e.g. 30s background prefetch) never cancels an in-flight
-// pull still needed by another caller; only when all waiters leave is the
-// underlying flight canceled, leaving .part intact on disk.
-func (d *Daemon) runCASFlight(ctx context.Context, aid a2al.Address, id [32]byte, dest string, holders []a2al.Address, token, grant string, force, liveOnly bool) (string, int64, error) {
+// runCASFlight serializes active downloads per object ID across local AIDs and
+// reference-counts waiters so the flight cancels only when all waiters depart,
+// leaving .part intact on disk.
+func (d *Daemon) runCASFlight(ctx context.Context, aid a2al.Address, id [32]byte, dest string, holders []a2al.Address, token, grant string, opts casGetOpts) (string, int64, error) {
 	retried := false
 	for {
 		if ctx.Err() != nil {
@@ -128,10 +211,9 @@ func (d *Daemon) runCASFlight(ctx context.Context, aid a2al.Address, id [32]byte
 		}
 		existing, ok := d.casFlights[id]
 		if ok {
-			// If existing flight was already canceled or caller asks force=true,
-			// wait for the old writer to fully exit before starting a new writer
-			// (force must never run as a second concurrent writer).
-			if existing.canceled || force {
+			// Serialize cross-AID, canceled, or force=true callers so each AID
+			// validates its own authorization against the holder.
+			if existing.canceled || opts.force || existing.ownerAID != aid {
 				done := existing.done
 				d.casFlightMu.Unlock()
 				select {
@@ -149,13 +231,17 @@ func (d *Daemon) runCASFlight(ctx context.Context, aid a2al.Address, id [32]byte
 				return "", 0, ctxErr
 			}
 			if fErr == nil {
+				if opts.maxBytes > 0 && fSize > opts.maxBytes {
+					return "", fSize, errCASMaxBytesExceeded
+				}
 				return fDest, fSize, nil
 			}
-			// If we joined another caller's flight that failed (e.g. background
-			// liveOnly=true prefetch failed while foreground wants liveOnly=false,
-			// or a different AID lacked grant, or it got canceled), take one turn
-			// as the sole writer with our own parameters.
-			if !retried && ((existing.liveOnly && !liveOnly) || existing.ownerAID != aid || existing.canceled) {
+			// Retry once as sole writer if a shared flight failed under stricter
+			// constraints or cancellation.
+			morePermissive := (existing.liveOnly && !opts.liveOnly) ||
+				(existing.directOnly && !opts.directOnly) ||
+				(errors.Is(fErr, errCASMaxBytesExceeded) && (opts.maxBytes == 0 || (existing.maxBytes > 0 && opts.maxBytes > existing.maxBytes)))
+			if !retried && (morePermissive || existing.canceled) {
 				retried = true
 				continue
 			}
@@ -164,17 +250,19 @@ func (d *Daemon) runCASFlight(ctx context.Context, aid a2al.Address, id [32]byte
 
 		fctx, cancel := context.WithCancel(context.Background())
 		f := &casFlight{
-			done:     make(chan struct{}),
-			waiters:  1,
-			cancel:   cancel,
-			ownerAID: aid,
-			liveOnly: liveOnly,
+			done:       make(chan struct{}),
+			waiters:    1,
+			cancel:     cancel,
+			ownerAID:   aid,
+			liveOnly:   opts.liveOnly,
+			directOnly: opts.directOnly,
+			maxBytes:   opts.maxBytes,
 		}
 		d.casFlights[id] = f
 		d.casFlightMu.Unlock()
 
 		go func() {
-			p, sz, err := d.executeCASPull(fctx, aid, id, dest, holders, token, grant, force, liveOnly)
+			p, sz, err := d.executeCASPull(fctx, aid, id, dest, holders, token, grant, opts)
 			f.dest, f.size, f.err = p, sz, err
 			d.casFlightMu.Lock()
 			if d.casFlights[id] == f {
@@ -217,15 +305,38 @@ func (d *Daemon) waitCASFlight(ctx context.Context, f *casFlight) (string, int64
 	}
 }
 
-func (d *Daemon) executeCASPull(ctx context.Context, aid a2al.Address, id [32]byte, dest string, holders []a2al.Address, token, grant string, force, liveOnly bool) (string, int64, error) {
+func (d *Daemon) verifyRemoteHolderAuth(ctx context.Context, aid, h a2al.Address, id [32]byte, token string, opts casGetOpts) error {
+	if opts.liveOnly {
+		return d.verifyCASHeadLive(ctx, aid, h, id, token, true)
+	}
+	if opts.directOnly {
+		if d.hasLiveCASConn(aid, h, true) {
+			err := d.verifyCASHeadLive(ctx, aid, h, id, token, true)
+			if err == nil || ctx.Err() != nil || errors.Is(err, errCASForbidden) || isAccessDeniedErr(err) || errors.Is(err, errCASObjectNotFound) || errors.Is(err, errCASHeadUnsupported) {
+				return err
+			}
+		}
+		return d.verifyCASHeadWithOpts(ctx, aid, h, id, token, true)
+	}
+	nr := d.disableRelayDefault()
+	if d.hasLiveCASConn(aid, h, nr) {
+		err := d.verifyCASHeadLive(ctx, aid, h, id, token, nr)
+		if err == nil || ctx.Err() != nil || errors.Is(err, errCASForbidden) || isAccessDeniedErr(err) || errors.Is(err, errCASObjectNotFound) || errors.Is(err, errCASHeadUnsupported) {
+			return err
+		}
+	}
+	return d.verifyCASHeadWithOpts(ctx, aid, h, id, token, nr)
+}
+
+func (d *Daemon) executeCASPull(ctx context.Context, aid a2al.Address, id [32]byte, dest string, holders []a2al.Address, token, grant string, opts casGetOpts) (string, int64, error) {
 	part := dest + ".part"
-	// Check if dest already exists on disk (e.g. concurrent ingest or previous flight).
+	// Check whether dest already exists and hashes to id; callers still verify
+	// authorization before mapping dest into their own cas-map.json.
+	var verifiedDiskSize int64 = -1
 	if st, err := os.Stat(dest); err == nil && !st.IsDir() {
 		if sz, verr := verifyCASFile(dest, id); verr == nil {
-			_ = os.Remove(part)
-			return dest, sz, nil
-		}
-		if force {
+			verifiedDiskSize = sz
+		} else if opts.force {
 			// Corrupted local dest under force=true: remove bad dest and .part before pulling.
 			_ = os.Remove(dest)
 			_ = os.Remove(part)
@@ -239,41 +350,89 @@ func (d *Daemon) executeCASPull(ctx context.Context, aid a2al.Address, id [32]by
 		if ctx.Err() != nil {
 			return "", 0, ctx.Err()
 		}
-		if p, sz, ok := d.lookupLocalObject(h, id); ok {
-			if !force {
+		if d.casLocalHolder(h) {
+			p, sz, ok := d.lookupLocalObject(h, id)
+			if !ok {
+				last = errCASObjectNotFound
+				continue
+			}
+			if !d.casObjectAllowed(h, aid, token, nil, id) {
+				last = errCASForbidden
+				continue
+			}
+			if opts.maxBytes > 0 && sz > opts.maxBytes {
+				return "", sz, errCASMaxBytesExceeded
+			}
+			if !opts.force {
 				d.rememberObjectRef(aid, id, grant, h, sz)
 				d.noteCASServed(h, aid, id)
 				return p, sz, nil
 			}
 			if vsz, verr := verifyCASFile(p, id); verr == nil {
+				if opts.maxBytes > 0 && vsz > opts.maxBytes {
+					return "", vsz, errCASMaxBytesExceeded
+				}
 				d.rememberObjectRef(aid, id, grant, h, vsz)
 				d.noteCASServed(h, aid, id)
 				return p, vsz, nil
 			}
+			last = errors.New("cas: local object corrupted")
+			continue
+		}
+
+		// For a verified dest on disk when !force (and no fetch hook), verify
+		// authorization via HEAD before reusing dest.
+		if verifiedDiskSize >= 0 && !opts.force && d.casFetchHook == nil {
+			if opts.maxBytes > 0 && verifiedDiskSize > opts.maxBytes {
+				return "", verifiedDiskSize, errCASMaxBytesExceeded
+			}
+			headErr := d.verifyRemoteHolderAuth(ctx, aid, h, id, token, opts)
+			if headErr == nil {
+				_ = os.Remove(part)
+				return dest, verifiedDiskSize, nil
+			}
+			if !errors.Is(headErr, errCASHeadUnsupported) {
+				last = headErr
+				continue
+			}
 		}
 		fetchOnce := func() error {
 			if d.casFetchHook != nil {
-				return d.casFetchHook(ctx, aid, h, id, dest, token, liveOnly)
+				return d.casFetchHook(ctx, aid, h, id, dest, token, opts.liveOnly)
 			}
-			if liveOnly {
-				return d.fetchCASToFileLive(ctx, aid, h, id, dest, token)
+			if opts.liveOnly {
+				// Reuse an existing direct live connection without dialing.
+				return d.fetchCASToFileLiveWithLimit(ctx, aid, h, id, dest, token, true, opts.maxBytes)
 			}
-			if d.connPool != nil && d.connPool.getLive(aid, h) != nil {
-				err := d.fetchCASToFileLive(ctx, aid, h, id, dest, token)
-				if err != nil && ctx.Err() == nil {
-					err = d.fetchCASToFile(ctx, aid, h, id, dest, token)
+			if opts.directOnly {
+				// Reuse a direct live connection if present, else dial with DisableRelay.
+				if d.hasLiveCASConn(aid, h, true) {
+					err := d.fetchCASToFileLiveWithLimit(ctx, aid, h, id, dest, token, true, opts.maxBytes)
+					if err == nil || ctx.Err() != nil || errors.Is(err, errCASMaxBytesExceeded) || errors.Is(err, errCASForbidden) || isAccessDeniedErr(err) || errors.Is(err, errCASObjectNotFound) {
+						return err
+					}
+				}
+				return d.fetchCASToFileWithOpts(ctx, aid, h, id, dest, token, true, opts.maxBytes)
+			}
+			nr := d.disableRelayDefault()
+			if d.hasLiveCASConn(aid, h, nr) {
+				err := d.fetchCASToFileLiveWithLimit(ctx, aid, h, id, dest, token, nr, opts.maxBytes)
+				if err != nil && ctx.Err() == nil && !errors.Is(err, errCASMaxBytesExceeded) && !errors.Is(err, errCASForbidden) && !isAccessDeniedErr(err) && !errors.Is(err, errCASObjectNotFound) {
+					err = d.fetchCASToFileWithOpts(ctx, aid, h, id, dest, token, nr, opts.maxBytes)
 				}
 				return err
 			}
-			return d.fetchCASToFile(ctx, aid, h, id, dest, token)
+			return d.fetchCASToFileWithOpts(ctx, aid, h, id, dest, token, nr, opts.maxBytes)
 		}
 		last = fetchOnce()
 		if errors.Is(last, errCASPartReset) && ctx.Err() == nil {
-			// A pre-existing .part was rejected (416 or bad prefix hash) and removed;
-			// retry once cleanly from byte 0 against the same holder.
+			// Retry once from byte 0 after a stale .part file is removed.
 			last = fetchOnce()
 		}
 		if last != nil {
+			if errors.Is(last, errCASMaxBytesExceeded) {
+				return "", 0, last
+			}
 			continue
 		}
 		st, err := os.Stat(dest)
@@ -281,12 +440,225 @@ func (d *Daemon) executeCASPull(ctx context.Context, aid a2al.Address, id [32]by
 			last = err
 			continue
 		}
+		if opts.maxBytes > 0 && st.Size() > opts.maxBytes {
+			return "", st.Size(), errCASMaxBytesExceeded
+		}
 		return dest, st.Size(), nil
 	}
 	if last == nil {
 		last = errors.New("cas: no holder known")
 	}
+	// Fallback to encrypted custodian blobs when direct transfer fails.
+	// Skipped on context cancellation, max_bytes_exceeded, or liveOnly prefetch,
+	// and requires an EncryptedCASRef owned by this local AID.
+	if ctx.Err() == nil && !opts.liveOnly && !errors.Is(last, errCASMaxBytesExceeded) {
+		if refs := d.aidBlobRefs(aid, id); len(refs) > 0 {
+			p2Dest, p2Size, p2Err := d.fetchCASFromCustodians(ctx, aid, id, dest, part, verifiedDiskSize, refs, opts)
+			if p2Err == nil {
+				return p2Dest, p2Size, nil
+			}
+			return "", 0, p2Err
+		}
+	}
 	return "", 0, last
+}
+
+func (d *Daemon) aidHasBlobRef(aid a2al.Address, id [32]byte) bool {
+	if d.custody == nil {
+		return false
+	}
+	cs := d.custody.peekClientStore(aid)
+	if cs == nil {
+		return false
+	}
+	return cs.HasBlobRef(hex.EncodeToString(id[:]))
+}
+
+func (d *Daemon) aidBlobRefs(aid a2al.Address, id [32]byte) []custody.EncryptedCASRef {
+	if d.custody == nil {
+		return nil
+	}
+	cs := d.custody.peekClientStore(aid)
+	if cs == nil {
+		return nil
+	}
+	return cs.AllBlobRefsForObject(hex.EncodeToString(id[:]))
+}
+
+// fetchCASFromCustodians fetches an encrypted blob across this AID's known
+// EncryptedCASRefs. Unavailable sources return errCustodyBlobUnavailable (502)
+// rather than 403, preserving deterministic size, relay, and context errors.
+func (d *Daemon) fetchCASFromCustodians(
+	ctx context.Context,
+	aid a2al.Address,
+	id [32]byte,
+	dest, part string,
+	verifiedDiskSize int64,
+	refs []custody.EncryptedCASRef,
+	opts casGetOpts,
+) (string, int64, error) {
+	objHex := hex.EncodeToString(id[:])
+
+	var validated []custody.ValidatedBlobRef
+	tooLarge := false
+	for _, r := range refs {
+		vr, err := custody.ValidateEncryptedCASRef(r, objHex)
+		if err != nil {
+			continue
+		}
+		if opts.maxBytes > 0 && vr.Ref.Enc.PlainSize > opts.maxBytes {
+			tooLarge = true
+			continue
+		}
+		validated = append(validated, vr)
+	}
+	if len(validated) == 0 {
+		if tooLarge {
+			return "", 0, errCASMaxBytesExceeded
+		}
+		return "", 0, errCustodyBlobUnavailable
+	}
+
+	// Reuse verified dest on disk when this AID owns a matching EncryptedCASRef.
+	if !opts.force && verifiedDiskSize >= 0 {
+		for _, vr := range validated {
+			if vr.Ref.Enc.PlainSize == verifiedDiskSize {
+				if opts.maxBytes > 0 && verifiedDiskSize > opts.maxBytes {
+					return "", verifiedDiskSize, errCASMaxBytesExceeded
+				}
+				_ = os.Remove(part)
+				return dest, verifiedDiskSize, nil
+			}
+		}
+	}
+
+	noRelay := opts.directOnly || d.disableRelayDefault()
+	var relayErr error
+
+	for _, vr := range validated {
+		if ctx.Err() != nil {
+			return "", 0, ctx.Err()
+		}
+		chunkSize := vr.Ref.Enc.ChunkSize
+		plainSize := vr.Ref.Enc.PlainSize
+
+		for _, src := range vr.Sources {
+			if !src.IsA2AL {
+				continue // skip unsupported carrier schemes
+			}
+			codec, err := custody.NewBlobAEAD(vr.Key[:], vr.BaseNonce[:], src.BlobID, plainSize, chunkSize)
+			if err != nil {
+				continue
+			}
+
+			pullSource := func(forceZero bool) (bool, error) {
+				var startChunk uint32
+				if forceZero || opts.force {
+					_ = os.Remove(part)
+					startChunk = 0
+				} else if st, serr := os.Stat(part); serr == nil && !st.IsDir() {
+					cur := st.Size()
+					if cur > 0 && cur == plainSize {
+						if ferr := finalizeCASPart(part, dest, id); ferr == nil {
+							return true, nil
+						}
+						// finalizeCASPart deleted the bad .part; fall through to chunk 0.
+						startChunk = 0
+					} else if cur > 0 && cur < plainSize {
+						startChunk = uint32(cur / int64(chunkSize))
+						aligned := int64(startChunk) * int64(chunkSize)
+						if aligned < cur {
+							_ = os.Truncate(part, aligned)
+						}
+					} else {
+						_ = os.Remove(part)
+						startChunk = 0
+					}
+				}
+
+				encOff := custody.BlobChunkEncOffset(startChunk, chunkSize)
+				encLen := vr.Ref.Enc.EncSize - encOff
+				if encLen <= 0 {
+					return false, errCustodyBlobUnavailable
+				}
+
+				getErr := d.custodyBlobGetStream(
+					ctx, aid, src.CustodianAID, src.BoxOwner,
+					src.BlobID, src.ReadToken, encOff, encLen, noRelay,
+					func(r io.Reader, resp protocol.CustodyResp) error {
+						if resp.TotalSize != vr.Ref.Enc.EncSize || resp.Offset != encOff {
+							return errCustodyBlobUnavailable
+						}
+						if err := os.MkdirAll(filepath.Dir(part), 0o700); err != nil {
+							return err
+						}
+						flags := os.O_CREATE | os.O_WRONLY
+						if startChunk == 0 {
+							flags |= os.O_TRUNC
+						}
+						pf, err := os.OpenFile(part, flags, 0o600)
+						if err != nil {
+							return err
+						}
+						writeOff := int64(startChunk) * int64(chunkSize)
+						if _, err := pf.Seek(writeOff, io.SeekStart); err != nil {
+							_ = pf.Close()
+							return err
+						}
+						decErr := custody.StreamDecryptBlobFromChunk(r, codec, startChunk, pf, nil)
+						syncErr := pf.Sync()
+						closeErr := pf.Close()
+						if decErr != nil {
+							return decErr
+						}
+						if syncErr != nil {
+							return syncErr
+						}
+						return closeErr
+					},
+				)
+				if getErr != nil {
+					if errors.Is(getErr, custody.ErrBlobDecrypt) {
+						_ = os.Remove(part)
+					}
+					return false, getErr
+				}
+				if ferr := finalizeCASPart(part, dest, id); ferr != nil {
+					// Retry once from chunk 0 if resuming over a corrupted .part prefix.
+					if startChunk > 0 && !forceZero && ctx.Err() == nil {
+						return false, errCASPartReset
+					}
+					return false, ferr
+				}
+				return true, nil
+			}
+
+			ok, perr := pullSource(false)
+			if errors.Is(perr, errCASPartReset) && ctx.Err() == nil {
+				ok, perr = pullSource(true)
+			}
+			if ok && perr == nil {
+				return dest, plainSize, nil
+			}
+			if ctx.Err() != nil {
+				return "", 0, ctx.Err()
+			}
+			if errors.Is(perr, host.ErrRelayRequired) || errors.Is(perr, host.ErrRelayQuotaExceeded) {
+				relayErr = perr
+			}
+		}
+	}
+
+	if ctx.Err() != nil {
+		return "", 0, ctx.Err()
+	}
+	if relayErr != nil {
+		return "", 0, relayErr
+	}
+	if tooLarge {
+		return "", 0, errCASMaxBytesExceeded
+	}
+	return "", 0, errCustodyBlobUnavailable
 }
 
 func (d *Daemon) casFetchDest(id [32]byte) (string, error) {
@@ -297,9 +669,7 @@ func (d *Daemon) casFetchDest(id [32]byte) (string, error) {
 	return filepath.Join(dir, hex.EncodeToString(id[:])+".bin"), nil
 }
 
-// noteLocalCASRedeem records that aid already holds id, as a redeem against
-// another local holder (hint or stored author). Identity get hits the local
-// shortcut after prefetch, so mapObject's noteCASServed would otherwise never run.
+// noteLocalCASRedeem records a local cache hit against another local holder (hint or author).
 func (d *Daemon) noteLocalCASRedeem(aid a2al.Address, id [32]byte, hint a2al.Address) {
 	holder := hint
 	if holder == (a2al.Address{}) {
@@ -328,10 +698,30 @@ func (d *Daemon) casHintHolders(local a2al.Address, id [32]byte, extra ...a2al.A
 	for _, a := range extra {
 		add(a)
 	}
-	if rec, ok := d.casRec(local, id); ok {
+	rec, hasRec := d.casRec(local, id)
+	if hasRec {
 		if a, err := a2al.ParseAddress(rec.Author); err == nil {
 			add(a)
 		}
+	}
+	hasExplicitHint := false
+	for _, a := range extra {
+		if a != (a2al.Address{}) {
+			hasExplicitHint = true
+			break
+		}
+	}
+	hasGroupResource := false
+	for _, res := range rec.Resources {
+		if res.Kind == cabinetGroup {
+			hasGroupResource = true
+			break
+		}
+	}
+	// Expand to group replica peers only for granted/group objects or when no
+	// explicit hint was supplied.
+	if hasExplicitHint && rec.Grant == "" && !hasGroupResource {
+		return out
 	}
 	if d.groups == nil || d.alignPeers == nil {
 		return out
@@ -371,6 +761,9 @@ func (d *Daemon) casHintHolders(local a2al.Address, id [32]byte, extra ...a2al.A
 }
 
 func (d *Daemon) prefetchObject(local a2al.Address, id [32]byte, hints ...a2al.Address) {
+	if d.syncOnly {
+		return
+	}
 	rec, _ := d.casRec(local, id)
 	if rec.Size > casPrefetchMax {
 		return

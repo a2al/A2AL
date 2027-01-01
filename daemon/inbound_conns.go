@@ -28,24 +28,32 @@ type inboundConnKey struct {
 //     live connection from this registry to open a single short-lived protocol
 //     stream, but MUST NEVER retain, Close, or record backoff against it.
 //   - This registry has zero dependencies on modeAConnPool or gateway.
+type inboundConnEntry struct {
+	conn      quic.Connection
+	isRelayed bool
+}
+
 type inboundConnRegistry struct {
 	mu    sync.RWMutex
-	conns map[inboundConnKey]quic.Connection
+	conns map[inboundConnKey]inboundConnEntry
 }
 
 func newInboundConnRegistry() *inboundConnRegistry {
 	return &inboundConnRegistry{
-		conns: make(map[inboundConnKey]quic.Connection),
+		conns: make(map[inboundConnKey]inboundConnEntry),
 	}
 }
 
 // put records conn as the latest borrowable inbound connection for (local, remote).
-func (r *inboundConnRegistry) put(local, remote a2al.Address, conn quic.Connection) {
+func (r *inboundConnRegistry) put(local, remote a2al.Address, conn quic.Connection, isRelayed bool) {
 	if r == nil || conn == nil {
 		return
 	}
 	r.mu.Lock()
-	r.conns[inboundConnKey{local: local, remote: remote}] = conn
+	r.conns[inboundConnKey{local: local, remote: remote}] = inboundConnEntry{
+		conn:      conn,
+		isRelayed: isRelayed,
+	}
 	r.mu.Unlock()
 }
 
@@ -58,7 +66,7 @@ func (r *inboundConnRegistry) delete(local, remote a2al.Address, conn quic.Conne
 	}
 	key := inboundConnKey{local: local, remote: remote}
 	r.mu.Lock()
-	if r.conns[key] == conn {
+	if ent, ok := r.conns[key]; ok && ent.conn == conn {
 		delete(r.conns, key)
 	}
 	r.mu.Unlock()
@@ -67,14 +75,24 @@ func (r *inboundConnRegistry) delete(local, remote a2al.Address, conn quic.Conne
 // getLive returns the registered inbound connection for (local, remote) if it
 // is still alive, or nil otherwise. It never closes or mutates connection state.
 func (r *inboundConnRegistry) getLive(local, remote a2al.Address) quic.Connection {
+	return r.getLiveFor(local, remote, false)
+}
+
+// getLiveFor returns the registered live inbound connection for (local, remote).
+// When directOnly is true, connections using a TURN relay (isRelayed) are
+// skipped so background prefetch and ?direct_only=1 never quietly pull over TURN.
+func (r *inboundConnRegistry) getLiveFor(local, remote a2al.Address, directOnly bool) quic.Connection {
 	if r == nil {
 		return nil
 	}
 	r.mu.RLock()
-	conn := r.conns[inboundConnKey{local: local, remote: remote}]
+	ent, ok := r.conns[inboundConnKey{local: local, remote: remote}]
 	r.mu.RUnlock()
-	if conn == nil || conn.Context().Err() != nil {
+	if !ok || ent.conn == nil || ent.conn.Context().Err() != nil {
 		return nil
 	}
-	return conn
+	if directOnly && ent.isRelayed {
+		return nil
+	}
+	return ent.conn
 }

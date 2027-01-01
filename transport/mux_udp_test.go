@@ -4,7 +4,9 @@
 package transport
 
 import (
+	"errors"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -105,5 +107,41 @@ func TestUDPMux_routing(t *testing.T) {
 	}
 	if n != len(shortPayload) || buf[0] != 0x40 {
 		t.Fatalf("QUIC short got %x, want %x", buf[:n], shortPayload)
+	}
+}
+
+func TestMuxQUICConn_SetReadDeadlineWakesBlockedRead(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := NewUDPMux(conn)
+	mux.StartReadLoop()
+	defer mux.Close()
+
+	qConn := mux.QUICPacketConn()
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 64)
+		_, _, rerr := qConn.ReadFrom(buf)
+		done <- rerr
+	}()
+
+	// Wait briefly so ReadFrom is actively blocked inside select without deadline.
+	time.Sleep(50 * time.Millisecond)
+	t0 := time.Now()
+	if err := qConn.SetReadDeadline(time.Now()); err != nil {
+		t.Fatalf("SetReadDeadline: %v", err)
+	}
+	select {
+	case rerr := <-done:
+		if !errors.Is(rerr, os.ErrDeadlineExceeded) {
+			t.Fatalf("ReadFrom err = %v, want os.ErrDeadlineExceeded", rerr)
+		}
+		if dur := time.Since(t0); dur > 200*time.Millisecond {
+			t.Fatalf("SetReadDeadline took %v to wake blocked ReadFrom", dur)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("SetReadDeadline failed to wake blocked muxQUICConn.ReadFrom")
 	}
 }

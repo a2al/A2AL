@@ -209,14 +209,14 @@ func (h *Host) ConnectFromRecord(ctx context.Context, expectRemote a2al.Address,
 	}
 
 	if len(directTargets) > 0 && hasSignal {
-		return h.connectRace(ctx, cert, h.addr, expectRemote, directTargets, er, false, hostKey)
+		return h.connectRace(ctx, cert, h.addr, expectRemote, directTargets, er, DialOptions{}, hostKey)
 	}
 	if len(directTargets) > 0 {
 		conn, err := h.connectHappy(ctx, cert, expectRemote, directTargets, DefaultConnectStagger)
 		return conn, false, err
 	}
 	if hasSignal {
-		return h.connectViaICESignal(ctx, cert, h.addr, expectRemote, er, false, hostKey)
+		return h.connectViaICESignal(ctx, cert, h.addr, expectRemote, er, DialOptions{}, hostKey)
 	}
 	if terr != nil {
 		return nil, false, terr
@@ -272,14 +272,14 @@ func (h *Host) ConnectFromRecordFor(ctx context.Context, localAgent, expectRemot
 	}
 
 	if len(directTargets) > 0 && hasSignal {
-		return h.connectRace(ctx, ag.cert, localAgent, expectRemote, directTargets, er, opts.DisableRelay, hostKey)
+		return h.connectRace(ctx, ag.cert, localAgent, expectRemote, directTargets, er, opts, hostKey)
 	}
 	if len(directTargets) > 0 {
 		conn, err := h.connectHappy(ctx, ag.cert, expectRemote, directTargets, DefaultConnectStagger)
 		return conn, false, err
 	}
 	if hasSignal {
-		return h.connectViaICESignal(ctx, ag.cert, localAgent, expectRemote, er, opts.DisableRelay, hostKey)
+		return h.connectViaICESignal(ctx, ag.cert, localAgent, expectRemote, er, opts, hostKey)
 	}
 	if terr != nil {
 		return nil, false, terr
@@ -353,7 +353,7 @@ func (h *Host) newIsolatedDirectV4Transport() (*quic.Transport, func(), error) {
 // When a winner is found the losing path's context is cancelled so its
 // goroutine exits promptly. Both goroutines always send exactly one value to
 // the buffered channel, so the collector never blocks indefinitely.
-func (h *Host) connectRace(ctx context.Context, localCert tls.Certificate, localAgent, expectRemote a2al.Address, targets []*net.UDPAddr, er *protocol.EndpointRecord, disableRelay bool, hostKey string) (quic.Connection, bool, error) {
+func (h *Host) connectRace(ctx context.Context, localCert tls.Certificate, localAgent, expectRemote a2al.Address, targets []*net.UDPAddr, er *protocol.EndpointRecord, opts DialOptions, hostKey string) (quic.Connection, bool, error) {
 	type res struct {
 		c         quic.Connection
 		isRelayed bool
@@ -434,7 +434,7 @@ func (h *Host) connectRace(ctx context.Context, localCert tls.Certificate, local
 		sample := raceSample
 		sampleMu.Unlock()
 		iceCtx := ctxWithRaceStartReflex(raceCtx, sample)
-		c, relayed, err := h.connectViaICESignal(iceCtx, localCert, localAgent, expectRemote, er, disableRelay, hostKey)
+		c, relayed, err := h.connectViaICESignal(iceCtx, localCert, localAgent, expectRemote, er, opts, hostKey)
 		ch <- res{c: c, isRelayed: relayed, err: err}
 	}()
 

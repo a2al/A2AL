@@ -1,20 +1,25 @@
 import { esc } from './util.js';
 
-// ISO/IEC 18004 Error Correction Level M parameters for Versions 1..12: [blocks, ecPerBlock]
+// ISO/IEC 18004 Error Correction Level M parameters for Versions 1..18: [blocks, ecPerBlock]
 const EC_M = [
   null,
   [1, 10], [1, 16], [1, 26], [2, 18], [2, 24], [4, 16],
   [4, 18], [4, 22], [5, 22], [5, 26], [5, 30], [8, 22],
+  [9, 22], [9, 24], [10, 24], [10, 28], [11, 28], [13, 26],
 ];
 
-// Alignment pattern coordinates (V1 has none; V2..V12 follow regular 2- or 3-step spacing)
+// Alignment pattern coordinates (ISO/IEC 18004 Annex E Table E.1 for V1..V18)
 function alignmentCoords(ver) {
   if (ver <= 1) return [];
-  if (ver <= 6) return [6, 4 * ver + 10];
-  const step = Math.ceil((4 * ver + 4) / 2);
-  const evenStep = step + (step & 1);
   const last = 4 * ver + 10;
-  return [6, last - evenStep, last];
+  const count = Math.floor(ver / 7) + 2;
+  if (count === 2) return [6, last];
+  const step = Math.ceil((last - 6) / (count - 1));
+  const evenStep = step + (step & 1);
+  const res = [6];
+  for (let i = count - 2; i >= 1; i--) res.push(last - i * evenStep);
+  res.push(last);
+  return res;
 }
 
 // ── GF(256) with primitive polynomial 0x11d ────────────────────────────────────
@@ -238,7 +243,7 @@ function penaltyScore(mod, size) {
   return score;
 }
 
-/** Encode arbitrary text as a QR Code matrix (EC Level M, byte mode, Versions 1..12). */
+/** Encode arbitrary text as a QR Code matrix (EC Level M, byte mode, Versions 1..18). */
 export function encodeQrMatrix(text) {
   const bytes = new TextEncoder().encode(String(text || ''));
   let ver = 0;
@@ -379,17 +384,19 @@ export function encodeQrPayload(kind, value) {
 export const QR_ICON_SVG = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="2" y="2" width="4.5" height="4.5" rx=".5"/><rect x="9.5" y="2" width="4.5" height="4.5" rx=".5"/><rect x="2" y="9.5" width="4.5" height="4.5" rx=".5"/><path d="M9.5 9.5h2v2h-2zm2.5 2.5h2v2h-2zm-2.5 2h1.5m2.5-4.5h1" stroke-linecap="square"/></svg>';
 
 /** Open the standard QR code modal for any AID or shareable link. */
-export function openQrModal(ctx, { title, subtitle = '', kind = 'aid', value }) {
+export function openQrModal(ctx, { title, subtitle = '', kind = 'aid', value, fallbackAid = '', onClose } = {}) {
   const { t, openModal, copyText } = ctx;
   const payload = encodeQrPayload(kind, value);
-  if (!payload) return;
+  if (!payload) return null;
+  const bareAid = String(fallbackAid || '').trim();
+  const showBareCopy = bareAid && bareAid !== payload;
   let svgHtml = '';
   try {
     svgHtml = renderQrSvg(payload, 212);
   } catch (e) {
     svgHtml = `<p class="muted" style="margin:1rem 0">${esc(e.message)}</p>`;
   }
-  openModal({
+  return openModal({
     title: title || t('common.qr'),
     cls: 'modal qr-modal',
     body: `
@@ -400,11 +407,15 @@ export function openQrModal(ctx, { title, subtitle = '', kind = 'aid', value }) 
         <div class="qr-raw mono">${esc(payload)}</div>
         <div class="qr-actions">
           <button type="button" class="btn btn-secondary btn-sm" id="qrCopy">⧉ ${esc(t('common.copy'))}</button>
+          ${showBareCopy ? `<button type="button" class="btn btn-ghost btn-sm" id="qrCopyAid">⧉ ${esc(t('qr.copy_aid'))}</button>` : ''}
           <button type="button" class="btn btn-primary btn-sm" data-close>${esc(t('common.close'))}</button>
         </div>
       </div>`,
     onMount(root) {
       root.querySelector('#qrCopy').onclick = () => copyText(payload);
+      const aidBtn = root.querySelector('#qrCopyAid');
+      if (aidBtn) aidBtn.onclick = () => copyText(bareAid);
     },
+    onClose,
   });
 }

@@ -17,17 +17,22 @@ import (
 )
 
 type perIDMockPunch struct {
-	mu          sync.Mutex
-	conns       map[a2al.NodeID]bool
-	sentTo      map[a2al.NodeID]int
-	invalidated map[a2al.NodeID]int
+	mu             sync.Mutex
+	conns          map[a2al.NodeID]bool
+	gens           map[a2al.NodeID]uint64
+	sentTo         map[a2al.NodeID]int
+	invalidated    map[a2al.NodeID]int
+	invalidatedGen map[a2al.NodeID][]uint64
+	onSend         func(id a2al.NodeID, gen uint64)
 }
 
 func newPerIDMockPunch() *perIDMockPunch {
 	return &perIDMockPunch{
-		conns:       make(map[a2al.NodeID]bool),
-		sentTo:      make(map[a2al.NodeID]int),
-		invalidated: make(map[a2al.NodeID]int),
+		conns:          make(map[a2al.NodeID]bool),
+		gens:           make(map[a2al.NodeID]uint64),
+		sentTo:         make(map[a2al.NodeID]int),
+		invalidated:    make(map[a2al.NodeID]int),
+		invalidatedGen: make(map[a2al.NodeID][]uint64),
 	}
 }
 
@@ -37,21 +42,38 @@ func (m *perIDMockPunch) HasConn(id a2al.NodeID) bool {
 	return m.conns[id]
 }
 
-func (m *perIDMockPunch) SendTo(_ context.Context, id a2al.NodeID, _ []byte) (bool, error) {
+func (m *perIDMockPunch) SendTo(_ context.Context, id a2al.NodeID, _ []byte) (bool, uint64, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if !m.conns[id] {
-		return false, nil
+		m.mu.Unlock()
+		return false, 0, nil
+	}
+	gen := m.gens[id]
+	if gen == 0 {
+		gen = 1
 	}
 	m.sentTo[id]++
-	return true, nil
+	hook := m.onSend
+	m.mu.Unlock()
+	if hook != nil {
+		hook(id, gen)
+	}
+	return true, gen, nil
 }
 
 func (m *perIDMockPunch) Punch(_ a2al.NodeID, _ *protocol.EndpointRecord, _ int) {}
 
-func (m *perIDMockPunch) InvalidateConn(id a2al.NodeID) {
+func (m *perIDMockPunch) InvalidateConn(id a2al.NodeID, connGen uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.invalidatedGen[id] = append(m.invalidatedGen[id], connGen)
+	curGen := m.gens[id]
+	if curGen == 0 {
+		curGen = 1
+	}
+	if connGen == 0 || connGen != curGen {
+		return
+	}
 	m.invalidated[id]++
 	delete(m.conns, id)
 }
@@ -85,6 +107,10 @@ func newBlackholeTestNode(t *testing.T, punch PunchTransport) *Node {
 //  3. when targeting the Mode B peer itself and timing out, invalidate only
 //     that peer's Mode B connection even if addrToID points elsewhere.
 func TestRPCForID_AttributesFailureAndProtectsSiblingModeB(t *testing.T) {
+	origMinWait := rpcMinWaitForInvalidate
+	rpcMinWaitForInvalidate = 10 * time.Millisecond
+	t.Cleanup(func() { rpcMinWaitForInvalidate = origMinWait })
+
 	mp := newPerIDMockPunch()
 	n := newBlackholeTestNode(t, mp)
 	n.SetLearnedPathFirst(true)
@@ -354,5 +380,79 @@ func TestExecRepProbe_CollidedAddrDoesNotPenalizeSibling(t *testing.T) {
 	}
 	if probedH == nil || probedH.v4.pendingFailCount != 0 {
 		t.Fatalf("expected probedID failure to be undone by recordProbeFailure, got %+v", probedH)
+	}
+}
+
+// TestWaitRPCAttempt_CrossGenTimeoutDoesNotInvalidateNewConn verifies that
+// waitRPCAttempt passes the exact connGen returned by SendTo to InvalidateConn:
+// if Mode B connection C1 (gen=1) is replaced by C2 (gen=2) while an RPC sent
+// on C1 is in flight, C1's late timeout invalidates gen=1 and leaves C2 intact,
+// whereas a timeout sent on C2 (gen=2) still invalidates C2.
+func TestWaitRPCAttempt_CrossGenTimeoutDoesNotInvalidateNewConn(t *testing.T) {
+	origMinWait := rpcMinWaitForInvalidate
+	rpcMinWaitForInvalidate = 10 * time.Millisecond
+	t.Cleanup(func() { rpcMinWaitForInvalidate = origMinWait })
+
+	mp := newPerIDMockPunch()
+	n := newBlackholeTestNode(t, mp)
+	n.SetLearnedPathFirst(true)
+
+	peerID := closeHearsayID(n.nid, 0x91)
+	peerAddr := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 91).To4(), Port: 4121}
+	n.BindPeerAddr(peerID, peerAddr)
+
+	mp.mu.Lock()
+	mp.conns[peerID] = true
+	mp.gens[peerID] = 1
+	mp.onSend = func(id a2al.NodeID, gen uint64) {
+		if id == peerID && gen == 1 {
+			mp.mu.Lock()
+			mp.gens[peerID] = 2
+			mp.mu.Unlock()
+		}
+	}
+	mp.mu.Unlock()
+
+	// 1. RPC sent on gen=1; C2 (gen=2) replaces C1 while RPC is in flight.
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	_, err := n.findNodeForID(ctx1, peerID, peerAddr, n.nid)
+	cancel1()
+	if err == nil {
+		t.Fatal("expected timeout on blackhole transport")
+	}
+
+	mp.mu.Lock()
+	gensAfter1 := append([]uint64(nil), mp.invalidatedGen[peerID]...)
+	evictsAfter1 := mp.invalidated[peerID]
+	hasAfter1 := mp.conns[peerID]
+	mp.onSend = nil
+	mp.mu.Unlock()
+
+	if len(gensAfter1) == 0 || gensAfter1[0] != 1 {
+		t.Fatalf("expected waitRPCAttempt to pass connGen=1, got %v", gensAfter1)
+	}
+	if evictsAfter1 != 0 || !hasAfter1 {
+		t.Fatalf("stale gen=1 timeout must not evict replacement gen=2: evicts=%d hasConn=%v", evictsAfter1, hasAfter1)
+	}
+
+	// 2. Subsequent RPC sent on gen=2 times out -> matching gen=2 MUST evict C2.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	_, err = n.findNodeForID(ctx2, peerID, peerAddr, n.nid)
+	cancel2()
+	if err == nil {
+		t.Fatal("expected timeout on blackhole transport")
+	}
+
+	mp.mu.Lock()
+	gensAfter2 := append([]uint64(nil), mp.invalidatedGen[peerID]...)
+	evictsAfter2 := mp.invalidated[peerID]
+	hasAfter2 := mp.conns[peerID]
+	mp.mu.Unlock()
+
+	if len(gensAfter2) < 2 || gensAfter2[len(gensAfter2)-1] != 2 {
+		t.Fatalf("expected second timeout to pass connGen=2, got %v", gensAfter2)
+	}
+	if evictsAfter2 != 1 || hasAfter2 {
+		t.Fatalf("matching gen=2 timeout must evict C2: evicts=%d hasConn=%v", evictsAfter2, hasAfter2)
 	}
 }

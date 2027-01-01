@@ -4,6 +4,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/group"
 )
 
@@ -154,9 +156,21 @@ func (d *Daemon) execGroupAppendHTTP(aidStr, groupIDStr string, body groupAppend
 		if err != nil {
 			return nil, err
 		}
-		desc, err := json.Marshal(map[string]any{"name": name, "size": size, "grant": grant})
+		descMap := map[string]any{"name": name, "size": size, "grant": grant}
+		desc, err := json.Marshal(descMap)
 		if err != nil {
 			return nil, err
+		}
+		// Group files strictly use own custodian ONLY (To="", Sources max 1), never peer inbound boxes.
+		// Pre-check body headroom (~600B) so we never start an orphaned upload whose cas_ref won't fit.
+		if len(desc)+600 <= group.MaxEntryBodySize {
+			if stageRes, serr := d.stageObjectToCustodian(aid, ref, "", a2al.Address{}, 0, false); serr == nil {
+				if merged, ok := mergeJSONCASRef(desc, stageRes.Ref, group.MaxEntryBodySize); ok {
+					desc = merged
+				} else {
+					_, _ = d.cancelBlobUpload(context.Background(), aid, stageRes.TaskID, false)
+				}
+			}
 		}
 		kind = "file"
 		opts = append(opts, group.WithRef(ref), group.WithBody(desc))

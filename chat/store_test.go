@@ -17,6 +17,14 @@ func addr(n byte) a2al.Address {
 	return a
 }
 
+func writeLegacyLogForTest(s *Store, peer a2al.Address, epoch, next uint64, recs []Rec) error {
+	f := logFile{Epoch: epoch, Next: next, Recs: make([]recWire, 0, len(recs))}
+	for _, r := range recs {
+		f.Recs = append(f.Recs, recToWire(r))
+	}
+	return writeCBOR(s.legacyLogPath(peer), f)
+}
+
 func TestStore_requestAcceptRefuseBlock(t *testing.T) {
 	s, err := Open(t.TempDir())
 	if err != nil {
@@ -295,20 +303,12 @@ func TestStore_appendInEpochSeqDedupAndUpgradeMarkSent(t *testing.T) {
 	if err := ls.SetMutual(p); err != nil {
 		t.Fatal(err)
 	}
-	legacyLog := &peerLog{
-		epoch: 0,
-		next:  5,
-		recs: []Rec{
-			{Epoch: 0, Seq: 1, Dir: DirOut, TS: 100, Kind: KindText, Body: "legacy-unsent", Status: StatusLocal},
-			{Epoch: 0, Seq: 4, Dir: DirOut, TS: 200, Kind: KindText, Body: "legacy-sent", Status: StatusSent},
-		},
-	}
-	ls.mu.Lock()
-	if err := ls.saveLogLocked(p, legacyLog); err != nil {
-		ls.mu.Unlock()
+	if err := writeLegacyLogForTest(ls, p, 0, 5, []Rec{
+		{Epoch: 0, Seq: 1, Dir: DirOut, TS: 100, Kind: KindText, Body: "legacy-unsent", Status: StatusLocal},
+		{Epoch: 0, Seq: 4, Dir: DirOut, TS: 200, Kind: KindText, Body: "legacy-sent", Status: StatusSent},
+	}); err != nil {
 		t.Fatal(err)
 	}
-	ls.mu.Unlock()
 
 	upgraded, err := Open(legacyDir)
 	if err != nil {
@@ -405,14 +405,9 @@ func TestStore_legacyGraduationEdgeCases(t *testing.T) {
 	if err := s1.SetMutual(p); err != nil {
 		t.Fatal(err)
 	}
-	s1.mu.Lock()
-	err = s1.saveLogLocked(p, &peerLog{
-		epoch: 0,
-		next:  1,
-		recs:  []Rec{{Epoch: 0, Seq: 1, Dir: DirIn, TS: 100, Kind: KindText, Body: "from-old", Status: StatusIn}},
-	})
-	s1.mu.Unlock()
-	if err != nil {
+	if err := writeLegacyLogForTest(s1, p, 0, 1, []Rec{
+		{Epoch: 0, Seq: 1, Dir: DirIn, TS: 100, Kind: KindText, Body: "from-old", Status: StatusIn},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	re1, err := Open(inOnlyDir)
@@ -433,17 +428,10 @@ func TestStore_legacyGraduationEdgeCases(t *testing.T) {
 	if err := s2.SetMutual(p); err != nil {
 		t.Fatal(err)
 	}
-	s2.mu.Lock()
-	err = s2.saveLogLocked(p, &peerLog{
-		epoch: 0,
-		next:  10,
-		recs: []Rec{
-			{Epoch: 0, Seq: 9, Dir: DirOut, TS: 100, Kind: KindText, Body: "old-out", Status: StatusSent},
-			{Epoch: 555, Seq: 1, Dir: DirIn, TS: 200, Kind: KindText, Body: "peer-new", Status: StatusIn},
-		},
-	})
-	s2.mu.Unlock()
-	if err != nil {
+	if err := writeLegacyLogForTest(s2, p, 0, 10, []Rec{
+		{Epoch: 0, Seq: 9, Dir: DirOut, TS: 100, Kind: KindText, Body: "old-out", Status: StatusSent},
+		{Epoch: 555, Seq: 1, Dir: DirIn, TS: 200, Kind: KindText, Body: "peer-new", Status: StatusIn},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	re2, err := Open(gradDir)

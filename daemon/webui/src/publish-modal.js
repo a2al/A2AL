@@ -1,11 +1,7 @@
-import { openProfileModal } from './profile-modal.js';
+import { openProfileModal, cardLampHTML } from './profile-modal.js';
 import {
   esc,
   shortAid,
-  aliasOf,
-  setAliasOf,
-  ensureAlias,
-  nextUniqueDefaultAlias,
   labelAid,
   setLoading,
   parseTags,
@@ -14,6 +10,7 @@ import {
   gatherProtocols,
   agentCardUrlFromServiceTcp,
 } from './util.js';
+import { aidIdenticonHTML, resolveDisplayName, getOwnAgent, hasPublicAgentCard } from './identity-names.js';
 
 const PUB_CATS = ['lang', 'gen', 'sense', 'data', 'reason', 'code', 'tool'];
 
@@ -38,45 +35,22 @@ function agentFor(list, aid) {
   return list.find((a) => a.aid === aid) || list[0];
 }
 
-function wireAliasEditor(root, aidOrFn) {
-  const aliasEl = root.querySelector('#pubAliasVal');
-  const form = root.querySelector('#pubAliasForm');
-  const input = root.querySelector('#pubAliasInput');
-  if (!aliasEl || !form || !input) return;
-  const getAid = typeof aidOrFn === 'function' ? aidOrFn : () => aidOrFn;
-
-  root.querySelector('#pubAliasEdit')?.addEventListener('click', () => {
-    const open = form.style.display !== 'none';
-    form.style.display = open ? 'none' : '';
-    if (!open) input.focus();
-  });
-
-  const save = () => {
-    const v = input.value.trim() || nextUniqueDefaultAlias();
-    setAliasOf(getAid(), v);
-    aliasEl.textContent = v;
-    input.value = v;
-    form.style.display = 'none';
-  };
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') save();
-    if (e.key === 'Escape') form.style.display = 'none';
-  });
-  input.addEventListener('blur', save);
-}
-
-function refreshProfileCard(root, agent) {
+function refreshProfileCard(root, agent, t) {
   const aidEl = root.querySelector('#pubAidLine');
   const nameEl = root.querySelector('#pubProfileName');
   const briefEl = root.querySelector('#pubProfileBrief');
+  const lampEl = root.querySelector('#pubCardLamp');
+  const latestAg = getOwnAgent(agent?.aid) || agent;
+  const hung = hasPublicAgentCard(latestAg);
   if (aidEl) aidEl.textContent = shortAid(agent?.aid || '');
+  if (lampEl && t) lampEl.innerHTML = `${cardLampHTML(hung)} ${esc(t(hung ? 'card.status.hung' : 'card.status.none'))}`;
   if (nameEl) {
-    nameEl.textContent = agent?.profile?.name || '—';
-    nameEl.classList.toggle('is-empty', !agent?.profile?.name);
+    nameEl.textContent = latestAg?.profile?.name || '—';
+    nameEl.classList.toggle('is-empty', !latestAg?.profile?.name);
   }
   if (briefEl) {
-    briefEl.textContent = agent?.profile?.brief || '—';
-    briefEl.classList.toggle('is-empty', !agent?.profile?.brief);
+    briefEl.textContent = latestAg?.profile?.brief || '—';
+    briefEl.classList.toggle('is-empty', !latestAg?.profile?.brief);
   }
 }
 
@@ -109,7 +83,8 @@ export function openPublishModal(ctx, { agentList, editAid = null, editSvc = nul
   }).join('');
 
   const initialAgent = agentFor(agentList, currentAid);
-  const alias = aliasOf(currentAid) || ensureAlias(currentAid);
+  const initialRes = resolveDisplayName(currentAid);
+  const initialHung = hasPublicAgentCard(initialAgent);
   const { boxes: protoBoxes, custom: protoCustom } = protoCheckboxHtml(editSvc);
   const defaultMetaUrl =
     editSvc?.meta?.url || editSvc?.meta?.URL || agentCardUrlFromServiceTcp(initialAgent?.service_tcp) || '';
@@ -123,18 +98,16 @@ export function openPublishModal(ctx, { agentList, editAid = null, editSvc = nul
 
       <div class="pub-modal-card" id="pubIdentity">
         <div class="pub-modal-identity-row">
-          <span class="pub-modal-alias" id="pubAliasVal">${esc(alias)}</span>
-          <button type="button" class="pub-modal-alias-edit" id="pubAliasEdit" title="${esc(t('agent.alias.set'))}">✏</button>
+          <span id="pubAvSlot">${aidIdenticonHTML(currentAid, 'gb-av')}</span>
+          <span class="pub-modal-alias" id="pubAliasVal">${esc(initialRes.name)}</span>
+          <span class="mono muted" id="pubAidLine">${esc(shortAid(initialAgent?.aid || ''))}</span>
         </div>
-        <div id="pubAliasForm" class="pub-modal-alias-form field" style="display:none;max-width:16rem">
-          <label>${esc(t('agent.alias.local_label'))}</label>
-          <input type="text" id="pubAliasInput" maxlength="24" value="${esc(alias)}" placeholder="${esc(t('agent.alias.placeholder'))}" style="width:100%" />
-          <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
-        </div>
-        <div class="mono muted" id="pubAidLine">${esc(shortAid(initialAgent?.aid || ''))}</div>
 
         <div class="pub-modal-profile-row">
-          <div class="pub-modal-eyebrow" style="margin-bottom:0">${esc(t('service.modal.section.profile'))}</div>
+          <div class="pub-modal-eyebrow" style="margin-bottom:0;display:flex;align-items:center;gap:6px">
+            <span>${esc(t('service.modal.section.profile'))}</span>
+            <span class="k-tag card-status-pill${initialHung ? ' is-on' : ''}" id="pubCardLamp">${cardLampHTML(initialHung)} ${esc(t(initialHung ? 'card.status.hung' : 'card.status.none'))}</span>
+          </div>
           <button type="button" class="btn btn-ghost btn-sm" id="pubEditProfile">${esc(t('service.modal.profile.edit_link'))}</button>
         </div>
         <div class="pub-modal-profile-name${initialAgent?.profile?.name ? '' : ' is-empty'}" id="pubProfileName">${esc(initialAgent?.profile?.name || '—')}</div>
@@ -250,13 +223,14 @@ export function openPublishModal(ctx, { agentList, editAid = null, editSvc = nul
       function syncAgentUi() {
         const ag = currentAgent();
         currentAid = ag?.aid || currentAid;
-        const a = aliasOf(currentAid) || ensureAlias(currentAid);
-        root.querySelector('#pubAliasVal').textContent = a;
-        root.querySelector('#pubAliasInput').value = a;
-        refreshProfileCard(root, ag);
+        const res = resolveDisplayName(currentAid);
+        root.querySelector('#pubAliasVal').textContent = res.name;
+        const avSlot = root.querySelector('#pubAvSlot');
+        if (avSlot) avSlot.innerHTML = aidIdenticonHTML(currentAid, 'gb-av');
+        const lampEl = root.querySelector('#pubCardLamp');
+        if (lampEl) lampEl.classList.toggle('is-on', hasPublicAgentCard(getOwnAgent(currentAid) || ag));
+        refreshProfileCard(root, ag, t);
       }
-
-      wireAliasEditor(root, () => currentAid);
 
       root.querySelectorAll('.pub-modal-protocols .chk').forEach((label) => {
         const cb = label.querySelector('input');

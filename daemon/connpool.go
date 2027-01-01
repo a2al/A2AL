@@ -96,11 +96,15 @@ type dialFunc func(ctx context.Context, local, remote a2al.Address, er *protocol
 // (tunnels) call retain/release to increment/decrement refs; the evictor skips
 // any connection with refs > 0, preventing premature closure of active tunnels.
 type modeAConnPool struct {
-	mu     sync.Mutex
-	pool   map[connPoolKey]*connPoolEntry
-	flight singleflight.Group
-	dial   dialFunc
-	log    *slog.Logger
+	mu          sync.Mutex
+	pool        map[connPoolKey]*connPoolEntry
+	inFlight    map[a2al.Address]int    // per-remote active dial count
+	clearGen    map[a2al.Address]uint64 // bumped by clearBackoffFor while inFlight[remote] > 0
+	clearAllGen uint64                  // bumped by ClearBackoffs (network change)
+	flight      singleflight.Group
+	dial        dialFunc
+	log         *slog.Logger
+	nowFn       func() time.Time
 	// onLive is invoked after a connection is newly written into the pool
 	// (including repair replacements). Cache hits do not call it. The
 	// callback must not run under p.mu.
@@ -109,14 +113,27 @@ type modeAConnPool struct {
 	// pool (off p.mu), giving callers a pure lifecycle hook without coupling
 	// the pool to gateway or reverse-stream handling.
 	onConnCached func(local, remote a2al.Address, conn quic.Connection)
+	// onDialFail is invoked off p.mu when a non-stale auto dial writes a backoff
+	// record. startedAt is captured before p.dial starts so peerObs can ignore
+	// any late failure racing a concurrent path-live event.
+	onDialFail func(remote a2al.Address, err error, startedAt time.Time)
 }
 
 func newModeAConnPool(dial dialFunc, log *slog.Logger) *modeAConnPool {
 	return &modeAConnPool{
-		pool: make(map[connPoolKey]*connPoolEntry),
-		dial: dial,
-		log:  log,
+		pool:     make(map[connPoolKey]*connPoolEntry),
+		inFlight: make(map[a2al.Address]int),
+		clearGen: make(map[a2al.Address]uint64),
+		dial:     dial,
+		log:      log,
 	}
+}
+
+func (p *modeAConnPool) now() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn()
+	}
+	return time.Now()
 }
 
 func (p *modeAConnPool) setOnLive(fn func(local, remote a2al.Address)) {
@@ -134,6 +151,15 @@ func (p *modeAConnPool) setOnConnCached(fn func(local, remote a2al.Address, conn
 	}
 	p.mu.Lock()
 	p.onConnCached = fn
+	p.mu.Unlock()
+}
+
+func (p *modeAConnPool) setOnDialFail(fn func(remote a2al.Address, err error, startedAt time.Time)) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.onDialFail = fn
 	p.mu.Unlock()
 }
 
@@ -187,16 +213,18 @@ func (p *modeAConnPool) acquire(ctx context.Context, local, remote a2al.Address,
 
 		case !ent.lastFailAt.IsZero():
 			if user {
-				delete(p.pool, key)
+				// User-initiated dial bypasses backoff without wiping accumulated
+				// background failCount; success in startDial clears the entry.
 				break
 			}
 			// Backoff entry: check whether the window has elapsed.
-			if time.Since(ent.lastFailAt) < connPoolBackoff(ent.failCount) {
+			if p.now().Sub(ent.lastFailAt) < connPoolBackoff(ent.failCount) {
 				p.mu.Unlock()
 				return nil, false, errors.New("a2al/daemon: connect in backoff, try again later")
 			}
-			// Backoff elapsed: remove and try again.
-			delete(p.pool, key)
+			// Backoff elapsed: keep ent in pool so consecutive auto failures
+			// accumulate failCount (15s→30s→60s→2m→4m→5m) until a dial succeeds
+			// or clearBackoffFor / ClearBackoffs resets it.
 		}
 	}
 	p.mu.Unlock()
@@ -226,14 +254,31 @@ type dialResult struct {
 // the dial still finishes and fills the pool.
 func (p *modeAConnPool) startDial(ctx context.Context, key connPoolKey, local, remote a2al.Address, er *protocol.EndpointRecord, noRelay, user bool) <-chan singleflight.Result {
 	return p.flight.DoChan(key.String(), func() (any, error) {
+		p.mu.Lock()
+		startedAt := p.now()
+		p.inFlight[remote]++
+		startClearGen := p.clearGen[remote]
+		startClearAllGen := p.clearAllGen
+		p.mu.Unlock()
+
 		dialCtx, dialCancel := context.WithTimeout(context.WithoutCancel(ctx), connPoolDialTimeout)
 		defer dialCancel()
 		p.log.Debug("connpool: dialing", "local", local.String(), "remote", remote.String(), "no_relay", noRelay, "user", user)
 		conn, isRelayed, dialErr := p.dial(dialCtx, local, remote, er, noRelay, user)
 
 		p.mu.Lock()
+		stale := p.clearGen[remote] != startClearGen || p.clearAllGen != startClearAllGen
+		if rem := p.inFlight[remote] - 1; rem <= 0 {
+			delete(p.inFlight, remote)
+			delete(p.clearGen, remote)
+		} else {
+			p.inFlight[remote] = rem
+		}
+
 		if dialErr != nil {
-			// Only record backoff for genuine network failures on auto paths.
+			// Only record backoff for genuine network failures on auto paths that
+			// were not superseded by a recovery event (clearBackoffFor /
+			// ClearBackoffs / newly live cached conn) while this dial was in flight.
 			// Excluded from the backoff penalty:
 			//   user-initiated: caller is waiting; do not force a 15s wait.
 			//   context.Canceled: our dial was superseded, or an upstream
@@ -242,19 +287,28 @@ func (p *modeAConnPool) startDial(ctx context.Context, key connPoolKey, local, r
 			//     is reachable) but B→A control exchange failed; the broken
 			//     connection has already been closed. Do not penalise future
 			//     dials — the remote should be retried immediately.
-			if !user && !errors.Is(dialErr, context.Canceled) && !errors.Is(dialErr, host.ErrControlExchangeIncomplete) {
-				ent := p.pool[key]
-				if ent == nil {
-					ent = &connPoolEntry{}
+			var onDialFail func(a2al.Address, error, time.Time)
+			liveNow := p.pool[key] != nil && p.pool[key].conn != nil && p.pool[key].conn.Context().Err() == nil
+			if stale || liveNow {
+				p.log.Debug("connpool: stale dial failure ignored after recovery", "key", key.String(), "err", dialErr)
+			} else if !user && !errors.Is(dialErr, context.Canceled) && !errors.Is(dialErr, host.ErrControlExchangeIncomplete) {
+				prevFails := 0
+				if ent := p.pool[key]; ent != nil && ent.conn == nil {
+					prevFails = ent.failCount
 				}
-				ent.conn = nil
-				ent.failCount++
-				ent.lastFailAt = time.Now()
+				ent := &connPoolEntry{
+					failCount:  prevFails + 1,
+					lastFailAt: p.now(),
+				}
 				p.pool[key] = ent
+				onDialFail = p.onDialFail
 				p.log.Debug("connpool: dial failed", "key", key.String(),
 					"fail_count", ent.failCount, "backoff", connPoolBackoff(ent.failCount), "err", dialErr)
 			}
 			p.mu.Unlock()
+			if onDialFail != nil {
+				onDialFail(remote, dialErr, startedAt)
+			}
 			return nil, dialErr
 		}
 
@@ -404,12 +458,25 @@ func (p *modeAConnPool) evictIdle() {
 // Returns nil if no live connection is cached for (local, remote).
 // Used by M6 QUIC direct delivery to check before falling back to DHT.
 func (p *modeAConnPool) getLive(local, remote a2al.Address) quic.Connection {
+	return p.getLiveFor(local, remote, false)
+}
+
+// getLiveFor returns a live pooled outbound connection for (local → remote).
+// When directOnly is true, connections using a TURN relay (ent.isRelayed) are
+// skipped regardless of the pool key they were cached under.
+func (p *modeAConnPool) getLiveFor(local, remote a2al.Address, directOnly bool) quic.Connection {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	// Try noRelay=false first (most common), then noRelay=true.
-	for _, noRelay := range []bool{false, true} {
+	order := [2]bool{false, true}
+	if directOnly {
+		order = [2]bool{true, false}
+	}
+	for _, noRelay := range order {
 		key := connPoolKey{local, remote, noRelay}
 		if ent, ok := p.pool[key]; ok && ent.conn != nil && ent.conn.Context().Err() == nil {
+			if directOnly && ent.isRelayed {
+				continue
+			}
 			ent.lastUsed = time.Now()
 			return ent.conn
 		}
@@ -500,14 +567,80 @@ func (p *modeAConnPool) release(local, remote a2al.Address, noRelay bool) {
 	p.mu.Unlock()
 }
 
+// inBackoff reports whether (local, remote, noRelay) currently has an active
+// failure-backoff window in the pool. Strictly read-only: never mutates state.
+func (p *modeAConnPool) inBackoff(local, remote a2al.Address, noRelay bool) bool {
+	return p.failCountInBackoff(local, remote, noRelay) > 0
+}
+
+// failCountInBackoff returns the consecutive failure count if (local, remote,
+// noRelay) is currently inside an active backoff window, or 0 otherwise.
+func (p *modeAConnPool) failCountInBackoff(local, remote a2al.Address, noRelay bool) int {
+	if p == nil {
+		return 0
+	}
+	key := connPoolKey{local, remote, noRelay}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ent, ok := p.pool[key]
+	if !ok || ent == nil || ent.conn != nil || ent.lastFailAt.IsZero() {
+		return 0
+	}
+	if p.now().Sub(ent.lastFailAt) < connPoolBackoff(ent.failCount) {
+		return ent.failCount
+	}
+	return 0
+}
+
+// backoffRemaining returns how much time remains in the active backoff window
+// for (local, remote, noRelay), or 0 when not in backoff.
+func (p *modeAConnPool) backoffRemaining(local, remote a2al.Address, noRelay bool) time.Duration {
+	if p == nil {
+		return 0
+	}
+	key := connPoolKey{local, remote, noRelay}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ent, ok := p.pool[key]
+	if !ok || ent == nil || ent.conn != nil || ent.lastFailAt.IsZero() {
+		return 0
+	}
+	rem := connPoolBackoff(ent.failCount) - p.now().Sub(ent.lastFailAt)
+	if rem < 0 {
+		return 0
+	}
+	return rem
+}
+
+// clearBackoffFor removes failure-backoff entries (ent.conn == nil) matching
+// remote across all local AIDs and noRelay keys without touching any cached
+// live connections. Bumps clearGen[remote] while dials to remote are in flight
+// so stale failures from before this recovery cannot backflow backoff state.
+func (p *modeAConnPool) clearBackoffFor(remote a2al.Address) {
+	if p == nil || remote == (a2al.Address{}) {
+		return
+	}
+	p.mu.Lock()
+	if p.inFlight[remote] > 0 {
+		p.clearGen[remote]++
+	}
+	for k, ent := range p.pool {
+		if k.remote == remote && (ent == nil || ent.conn == nil) {
+			delete(p.pool, k)
+		}
+	}
+	p.mu.Unlock()
+}
+
 // ClearBackoffs removes failure-backoff entries (ent.conn == nil) from the pool
 // without touching any cached connections. Called after a confirmed network
-// change so previously unreachable peers can be retried immediately.
+// change so unreachable peers can be retried immediately.
 func (p *modeAConnPool) ClearBackoffs() {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
+	p.clearAllGen++
 	for k, ent := range p.pool {
 		if ent == nil || ent.conn == nil {
 			delete(p.pool, k)

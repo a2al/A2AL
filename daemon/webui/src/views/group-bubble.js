@@ -1,7 +1,31 @@
-import { esc, shortAid, shortAidHTML, aidAvStyle, colorizeAtShortAids, aliasOf, setAliasOf, nextUniqueDefaultAlias, base64ToUtf8 } from '../util.js';
+import { esc, shortAid, shortAidHTML, colorizeAtShortAids, base64ToUtf8 } from '../util.js';
+import {
+  aidIdenticonHTML,
+  aidIdenticonSvg,
+  resolveDisplayName,
+  displayNameOf,
+  editableLocalRemarkOf,
+  setLocalRemark,
+  isOwnAid,
+  getOwnAgent,
+  hydrateOwnCard,
+  hydratePeerName,
+  hydratePeerNamesBatch,
+  isPeerNameStale,
+  subscribeNames,
+} from '../identity-names.js';
+import { mountOwnNameEditor, nicknameBadgeHTML } from '../profile-modal.js';
 import { getLocale } from '../i18n.js';
 import { getToken } from '../api.js';
 import { QR_ICON_SVG, openQrModal } from '../qr.js';
+import { openCustodyAgentModal } from '../custody-agent-modal.js';
+import {
+  buildChatInitialURL,
+  buildChatPageURL,
+  olderPageRange,
+  computeChatRefreshQuery,
+  capThreadSnap,
+} from '../thread-paging.js';
 
 const POLL_MS = 1000;
 const PAGE = 50;
@@ -36,6 +60,7 @@ export function openGroupBubble(ctx, agent) {
   let oldestSeq = 0;
   let headSeq = 0;
   let chatEntries = [];
+  let chatOldestIdx = 0;
   let chatScanned = 0;
   let timer = null;
   let es = null;
@@ -44,6 +69,7 @@ export function openGroupBubble(ctx, agent) {
   let gen = 0;
   let listSig = '';
   let aliasTarget = viewAid;
+  let unsubNames = null;
   let act = {};
   let prevUnread = {};
   const hydrated = new Set();
@@ -81,11 +107,7 @@ export function openGroupBubble(ctx, agent) {
     cls: 'modal modal-chat',
     body: `
       <div class="gb">
-        <div class="gb-alias-form field" id="gb-who-form" hidden>
-          <label>${esc(t('agent.alias.local_label'))}</label>
-          <input type="text" maxlength="24" placeholder="${esc(t('agent.alias.placeholder'))}" />
-          <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
-        </div>
+        <div class="gb-alias-form" id="gb-who-form" hidden></div>
         <div class="gb-progress" id="gb-progress" hidden title="${esc(t('gb.refreshing'))}">
           <i class="gb-progress-bar"></i>
         </div>
@@ -126,6 +148,7 @@ export function openGroupBubble(ctx, agent) {
       </div>`,
     onClose() {
       stopped = true;
+      if (unsubNames) { unsubNames(); unsubNames = null; }
       stashThread(sel);
       if (timer) clearTimeout(timer);
       if (es) { es.close(); es = null; }
@@ -165,11 +188,28 @@ export function openGroupBubble(ctx, agent) {
       paintWho();
       h.querySelector('.gb-who').addEventListener('click', onWhoClick);
       whoEl.addEventListener('click', onHeadWhoClick);
-      aliasForm.querySelector('input').addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); saveAlias(); }
-        if (e.key === 'Escape') aliasForm.hidden = true;
+      unsubNames = subscribeNames((changed) => {
+        if (stopped) return;
+        const set = new Set(changed || []);
+        paintWho();
+        listSig = '';
+        renderList();
+        if (whoEl && whoEl.querySelector('.gb-members.open')) {
+          whoEl.querySelectorAll('[data-mem-label]').forEach((el) => {
+            const maid = el.dataset.memLabel;
+            if (!maid || (set.size && !set.has(maid))) return;
+            el.innerHTML = nameHTML(maid, viewAid);
+          });
+        } else {
+          paintHead();
+        }
+        if (sel.startsWith('g:')) paintGroup();
+        else if (sel.startsWith('c:')) {
+          if (listedRel(chatPeer()) === 'in_pending') paintChatInvite();
+          else paintChat();
+        } else if (sel === 'requests') paintRequests();
       });
-      aliasForm.querySelector('input').addEventListener('blur', saveAlias);
+      hydrateOwnCard(api, viewAid).catch(() => {});
       threadEl.addEventListener('scroll', onScroll);
       threadEl.addEventListener('click', onThreadClick);
       document.addEventListener('visibilitychange', onVis);
@@ -441,11 +481,12 @@ export function openGroupBubble(ctx, agent) {
   function saveThreadSnap(kind, id, data) {
     if (!id) return;
     const key = `${kind}:${id}`;
-    threadCache.set(key, data);
-    const json = JSON.stringify(data);
+    const bounded = capThreadSnap(kind, data);
+    threadCache.set(key, bounded);
+    const json = JSON.stringify(bounded);
     try { localStorage.setItem(threadSnapKey(kind, id), json); } catch (_) { /* */ }
     try { sessionStorage.setItem(threadSnapKey(kind, id), json); } catch (_) { /* */ }
-    const ts = lastEntryTs(data && data.entries);
+    const ts = lastEntryTs(bounded && bounded.entries);
     if (ts) touch(key, ts);
   }
 
@@ -783,18 +824,19 @@ export function openGroupBubble(ctx, agent) {
   }
 
   function whoName() {
-    return aliasOf(viewAid) || shortAid(viewAid);
+    return displayNameOf(viewAid, { viewerAid: viewAid });
   }
 
   function paintWho() {
     const modal = threadEl && threadEl.closest('.modal');
     const bar = modal && modal.querySelector('.gb-who');
     if (!bar) return;
-    const name = whoName();
+    const res = resolveDisplayName(viewAid, { viewerAid: viewAid });
     bar.innerHTML = `
-      <div class="gb-av" style="${aidAvStyle(viewAid)}">${esc(initial(name))}</div>
-      <span class="gb-who-alias">${esc(name)}</span>
-      <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.alias.set'))}">✏</button>
+      ${aidIdenticonHTML(viewAid, 'gb-av')}
+      <span class="gb-who-alias">${esc(res.name)}</span>
+      ${nicknameBadgeHTML(t, res.nicknameScope)}
+      <button type="button" class="btn btn-ghost btn-xs" data-alias title="${esc(t('agent.name.edit'))}">✏</button>
       <span class="aid-short">${shortAidHTML(viewAid)}</span>
       <button type="button" class="btn btn-ghost btn-xs" data-copy title="${esc(t('common.copy'))}">⧉</button>
       <button type="button" class="btn btn-ghost btn-xs" data-who-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>`;
@@ -812,22 +854,73 @@ export function openGroupBubble(ctx, agent) {
     if (ev.target.closest('[data-copy]')) copyText(viewAid);
   }
 
-  function openAlias(aid) {
-    aliasTarget = aid;
-    aliasForm.hidden = false;
-    const input = aliasForm.querySelector('input');
-    input.value = aliasOf(aid);
-    input.focus();
+  function closeAliasForm() {
+    aliasForm.hidden = true;
+    aliasForm.innerHTML = '';
   }
 
-  function saveAlias() {
-    if (aliasForm.hidden) return;
-    const v = aliasForm.querySelector('input').value.trim();
-    setAliasOf(aliasTarget, v || nextUniqueDefaultAlias());
-    aliasForm.hidden = true;
-    paintWho();
-    renderList();
-    paintHead();
+  function openAlias(aid) {
+    if (!aliasForm.hidden && aliasTarget === aid) {
+      closeAliasForm();
+      return;
+    }
+    aliasTarget = aid;
+    aliasForm.hidden = false;
+    if (isOwnAid(aid)) {
+      const siblingHeading = aid !== viewAid
+        ? t('agent.name.editing_sibling', { aid: shortAid(aid) })
+        : '';
+      mountOwnNameEditor(aliasForm, {
+        ctx,
+        agent: getOwnAgent(aid) || { aid },
+        heading: siblingHeading,
+        onSaved: () => {
+          closeAliasForm();
+          paintWho();
+          listSig = '';
+          renderList();
+          paintHead();
+          ctx.onRefresh?.();
+        },
+        onCancel: closeAliasForm,
+      });
+      return;
+    }
+    const res = resolveDisplayName(aid, { viewerAid: viewAid });
+    const curRemark = editableLocalRemarkOf(aid);
+    const hint = res.netName
+      ? t('agent.remark.hint_with_net', { net: res.netName })
+      : t('agent.remark.hint');
+    aliasForm.innerHTML = `
+      <div class="own-name-ed">
+        <label>${esc(t('agent.remark.label'))}</label>
+        <input type="text" class="own-name-inp" maxlength="48"
+          value="${esc(curRemark)}" placeholder="${esc(res.netName || t('agent.remark.placeholder'))}" />
+        <div class="hint own-name-hint">${esc(hint)}</div>
+        <div class="own-name-acts">
+          <button type="button" class="btn btn-primary btn-xs" data-rem-save>${esc(t('common.save'))}</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-rem-cancel>${esc(t('common.cancel'))}</button>
+        </div>
+      </div>`;
+    const input = aliasForm.querySelector('.own-name-inp');
+    const saveRemark = async () => {
+      await setLocalRemark(aliasTarget, input.value.trim(), { flush: true });
+      closeAliasForm();
+      paintWho();
+      listSig = '';
+      renderList();
+      paintHead();
+      if (sel.startsWith('c:')) paintChat();
+      else if (sel.startsWith('g:')) paintGroup();
+    };
+    aliasForm.querySelector('[data-rem-save]').onclick = saveRemark;
+    aliasForm.querySelector('[data-rem-cancel]').onclick = closeAliasForm;
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); saveRemark(); }
+      if (e.key === 'Escape') { e.preventDefault(); closeAliasForm(); }
+    });
+    input.focus();
+    input.select();
   }
 
   function onVis() {
@@ -847,18 +940,24 @@ export function openGroupBubble(ctx, agent) {
 
   function startDoorbell() {
     try {
-      const src = new EventSource(`/agents/${encodeURIComponent(viewAid)}/events?types=chat.invites,chat.unread,chat.received,group.unread,mailbox.received`);
+      const src = new EventSource(`/agents/${encodeURIComponent(viewAid)}/events?types=chat.invites,chat.unread,chat.received,chat.status,group.unread,mailbox.received`);
       es = src;
       const kick = (ev) => {
         let d = {};
         try { d = JSON.parse(ev.data || '{}') || {}; } catch (_) { /* */ }
-        if (d.peer) touch(`c:${d.peer}`, Date.now());
-        if (d.group_id) touch(`g:${d.group_id}`, Date.now());
+        const peer = d.peer || (d.data && d.data.peer);
+        const gid = d.group_id || (d.data && d.data.group_id);
+        if (peer) touch(`c:${peer}`, Date.now());
+        if (gid) touch(`g:${gid}`, Date.now());
+        if (ev.type === 'chat.received' && peer && isPeerNameStale(viewAid, peer)) {
+          hydratePeerName(api, viewAid, peer).catch(() => {});
+        }
         refreshRoster({ silent: true, box: true }).then(() => refreshThreadTail());
       };
       src.addEventListener('chat.invites', kick);
       src.addEventListener('chat.unread', kick);
       src.addEventListener('chat.received', kick);
+      src.addEventListener('chat.status', kick);
       src.addEventListener('group.unread', kick);
       src.addEventListener('mailbox.received', kick);
     } catch (_) { /* poll remains */ }
@@ -1012,7 +1111,7 @@ export function openGroupBubble(ctx, agent) {
     for (const it of listedFriends()) {
       const key = `c:${it.peer}`;
       html += `<button type="button" class="gb-list-item${sel === key ? ' on' : ''}" data-sel="${esc(key)}">
-        <span class="gb-list-main"><span class="gb-list-label">${esc(displayName(it.peer))}</span></span>
+        <span class="gb-list-main"><span class="gb-list-label">${esc(displayName(it.peer, viewAid))}</span></span>
         ${lamps(key, it.unread_count)}</button>`;
     }
     if (!(contacts.friends || []).length && rosterBusy) {
@@ -1141,11 +1240,9 @@ export function openGroupBubble(ctx, agent) {
       const n = Number(headMeta?.member_count ?? g.member_count) || 0;
       const members = headMeta?.members || [];
       const pop = members.map((m) => {
-        const al = aliasOf(m.aid);
-        const label = al ? esc(al) : shortAidHTML(m.aid);
         return `<div class="gb-mem">
-          <span class="gb-av-sm" style="${aidAvStyle(m.aid)}">${esc(initial(al || shortAid(m.aid)))}</span>
-          <span>${label}</span>
+          <span class="gb-av-sm aid-av-id">${aidIdenticonSvg(m.aid)}</span>
+          <span data-mem-label="${esc(m.aid)}">${nameHTML(m.aid, viewAid)}</span>
           <span class="gb-mem-acts">
             <button type="button" class="gb-act" data-copy-aid="${esc(m.aid)}" title="${esc(t('common.copy'))}">⧉</button>
             <button type="button" class="gb-act" data-mention="${esc(m.aid)}" title="${esc(t('gb.mention'))}">@</button>
@@ -1160,11 +1257,19 @@ export function openGroupBubble(ctx, agent) {
           <div class="gb-members-pop">${pop || `<div class="gb-mem muted">${esc(t('gb.members'))}</div>`}</div>
         </div>`;
       const wrap = whoEl.querySelector('.gb-members');
+      const hydrateMembers = () => {
+        if (!members.length) return;
+        hydratePeerNamesBatch(api, viewAid, members.map((m) => m.aid), { concurrency: 3, maxCount: 20 }).catch(() => {});
+      };
       wrap.querySelector('.gb-members-btn').onclick = (e) => {
         e.stopPropagation();
         wrap.classList.add('open');
+        hydrateMembers();
       };
-      wrap.addEventListener('mouseenter', () => wrap.classList.add('open'));
+      wrap.addEventListener('mouseenter', () => {
+        wrap.classList.add('open');
+        hydrateMembers();
+      });
       const me = members.find((m) => m.aid === viewAid);
       const role = (me && me.role) || '';
       leaveBtn.hidden = role === 'creator';
@@ -1190,10 +1295,11 @@ export function openGroupBubble(ctx, agent) {
     }
     const peer = chatPeer();
     const rel = listedRel(peer);
-    const name = displayName(peer);
+    const name = displayName(peer, viewAid);
+    const editTitle = isOwnAid(peer) ? t('agent.name.edit') : t('agent.remark.set');
     whoEl.innerHTML = `
       <span class="gb-who-alias">${esc(name)}</span>
-      <button type="button" class="btn btn-ghost btn-xs" data-peer-alias title="${esc(t('agent.alias.set'))}">✏</button>
+      <button type="button" class="btn btn-ghost btn-xs" data-peer-alias title="${esc(editTitle)}">✏</button>
       <span class="aid-short">${shortAidHTML(peer)}</span>
       <button type="button" class="btn btn-ghost btn-xs" data-peer-copy title="${esc(t('common.copy'))}">⧉</button>
       <button type="button" class="btn btn-ghost btn-xs" data-peer-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>`;
@@ -1243,7 +1349,7 @@ export function openGroupBubble(ctx, agent) {
     if (!bar) return;
     const on = sel.startsWith('g:') && replyDraft && !composerEl.hidden;
     bar.hidden = !on;
-    if (on && txt) txt.textContent = t('gb.replying', { who: displayName(replyDraft.author) });
+    if (on && txt) txt.textContent = t('gb.replying', { who: displayName(replyDraft.author, viewAid) });
   }
 
   function mentionAids() {
@@ -1263,8 +1369,8 @@ export function openGroupBubble(ctx, agent) {
     const rows = [];
     for (const aid of mentionAids()) {
       rows.push({ token: aid, aid });
-      const al = aliasOf(aid);
-      if (al) rows.push({ token: al, aid });
+      const r = resolveDisplayName(aid, { viewerAid: viewAid });
+      if (!r.isFallback && r.name) rows.push({ token: r.name, aid });
       rows.push({ token: shortAid(aid), aid });
     }
     rows.sort((a, b) => b.token.length - a.token.length);
@@ -1412,7 +1518,7 @@ export function openGroupBubble(ctx, agent) {
           const title = (inv.title || '').trim() || t('gb.room_invite.plain');
           html += `<div class="gb-board-row">
             <div class="gb-board-item">
-              <span class="gb-list-label">${esc(t('gb.room_invite', { who: displayName(inv.sender), title }))}</span>
+              <span class="gb-list-label">${esc(t('gb.room_invite', { who: displayName(inv.sender, viewAid), title }))}</span>
               <span class="gb-invite-hint">${shortAidHTML(inv.sender)}</span>
             </div>
             <button type="button" class="btn btn-ghost btn-xs" data-ignore="${esc(inv.message_id)}">${esc(t('gb.ignore'))}</button>
@@ -1421,7 +1527,7 @@ export function openGroupBubble(ctx, agent) {
         }
         for (const it of inP) {
           html += `<button type="button" class="gb-board-item" data-sel="c:${esc(it.peer)}">
-            <span class="gb-list-label">${esc(displayName(it.peer))}</span>
+            <span class="gb-list-label">${esc(displayName(it.peer, viewAid))}</span>
             <span class="gb-invite-hint muted">${esc(t('gb.pending_in_hint'))}</span>
           </button>`;
         }
@@ -1437,7 +1543,7 @@ export function openGroupBubble(ctx, agent) {
           const stCls = st === 'error' || st === 'refused' ? ' err' : (st === 'accepted' ? ' ok' : '');
           html += `<div class="gb-board-row">
             <button type="button" class="gb-board-item" data-sel="c:${esc(peer)}">
-              <span class="gb-list-label">${esc(displayName(peer))}</span>
+              <span class="gb-list-label">${esc(displayName(peer, viewAid))}</span>
               <span class="gb-invite-st${stCls}">${esc(inviteStatusLabel(rec))}</span>
             </button>
             <button type="button" class="btn btn-ghost btn-xs" data-forget="${esc(peer)}">${esc(st === 'accepted' ? t('chat.invite.forget') : t('chat.withdraw'))}</button>
@@ -1497,7 +1603,8 @@ export function openGroupBubble(ctx, agent) {
   }
 
   async function sendRequest() {
-    const peer = (threadEl.querySelector('#gb-peer')?.value || '').trim();
+    const rawPeer = (threadEl.querySelector('#gb-peer')?.value || '').trim();
+    const peer = extractPeerAid(rawPeer);
     const note = (threadEl.querySelector('#gb-note')?.value || '').trim();
     const errEl = threadEl.querySelector('.gb-form-err');
     const showErr = (msg) => {
@@ -1524,7 +1631,8 @@ export function openGroupBubble(ctx, agent) {
       await openSel(`c:${peer}`);
       return;
     }
-    localOut[peer] = { note, sending: false, error: '', since: Date.now(), status: 'sending' };
+    const card = rawPeer !== peer ? rawPeer : '';
+    localOut[peer] = { note, card, sending: false, error: '', since: Date.now(), status: 'sending' };
     saveLocalOut();
     applyLocalOut();
     await openSel(`c:${peer}`);
@@ -1543,13 +1651,14 @@ export function openGroupBubble(ctx, agent) {
       st.error = '';
     }
     const note = st.note || '';
+    const peerParam = st.card || peer;
     saveLocalOut();
     applyLocalOut();
     if (sel === `c:${peer}`) paintHead();
     try {
       await api(`/agents/${encodeURIComponent(viewAid)}/chat/request`, {
         method: 'POST',
-        body: JSON.stringify({ peer, note }),
+        body: JSON.stringify({ peer: peerParam, note }),
       });
       if (!localOut[peer]) {
         try {
@@ -1564,6 +1673,7 @@ export function openGroupBubble(ctx, agent) {
       await refreshRoster();
       if (localOut[peer]) {
         localOut[peer].sending = false;
+        delete localOut[peer].card;
         if (serverHas(serverContacts.friends, peer)) {
           localOut[peer].status = 'accepted';
           localOut[peer].error = '';
@@ -1646,6 +1756,11 @@ export function openGroupBubble(ctx, agent) {
       headSeq = Number(page.scanned_to_seq) || maxSeq;
       paintGroup('bottom');
       saveThreadSnap('g', id, { entries, oldestSeq, headSeq, headMeta });
+      // Lazy bounded hydration for visible speakers in the opened group (direct_only=1).
+      const speakers = entries.map((e) => e.author).filter((a) => a && a !== viewAid);
+      if (speakers.length) {
+        hydratePeerNamesBatch(api, viewAid, speakers, { concurrency: 3, maxCount: 12 }).catch(() => {});
+      }
     } catch (_) {
       if (stopped || g !== gen) return;
       if (!entries.length) {
@@ -1658,9 +1773,13 @@ export function openGroupBubble(ctx, agent) {
 
   async function loadChat(g) {
     const peer = chatPeer();
+    if (peer) {
+      hydratePeerName(api, viewAid, peer).catch(() => {});
+    }
     const snap = loadThreadSnap('c', peer);
     if (snap && Array.isArray(snap.entries) && snap.entries.length) {
       chatEntries = snap.entries;
+      chatOldestIdx = Number(snap.oldestIdx) || Number(chatEntries[0]?.idx) || 0;
       chatScanned = Number(snap.scanned) || 0;
       paintHead();
       if (listedRel(peer) === 'in_pending') {
@@ -1670,6 +1789,7 @@ export function openGroupBubble(ctx, agent) {
       paintChat('bottom');
     } else {
       chatEntries = [];
+      chatOldestIdx = 0;
       chatScanned = 0;
       paintHead();
       const rel = listedRel(peer);
@@ -1683,14 +1803,15 @@ export function openGroupBubble(ctx, agent) {
     if (rel === 'in_pending') return;
     setBusy('thread', true);
     try {
-      const page = await api(`/agents/${encodeURIComponent(viewAid)}/chat/peers/${encodeURIComponent(peer)}?after_seq=0&limit=${PAGE}`);
+      const page = await api(buildChatInitialURL(viewAid, peer, PAGE));
       if (stopped || g !== gen) return;
       chatEntries = [];
+      chatOldestIdx = 0;
       mergeChat(page.entries || []);
       const next = Number(page.scanned_to);
       chatScanned = Number.isFinite(next) ? next : 0;
       paintChat('bottom');
-      saveThreadSnap('c', peer, { entries: chatEntries, scanned: chatScanned });
+      saveThreadSnap('c', peer, { entries: chatEntries, oldestIdx: chatOldestIdx, scanned: chatScanned });
     } catch (_) {
       if (stopped || g !== gen) return;
       if (!chatEntries.length) paintChat('bottom');
@@ -1732,22 +1853,18 @@ export function openGroupBubble(ctx, agent) {
         paintChatInvite();
         return;
       }
-      if (!chatPeer()) return;
+      const g = gen;
+      const peer = chatPeer();
+      if (!peer) return;
       try {
-        const staleAfter = chatStaleAfter();
-        let after = chatScanned;
-        let limit = PAGE;
-        if (staleAfter != null) {
-          after = Math.min(staleAfter, chatScanned);
-          limit = Math.max(PAGE, (chatScanned - after) + PAGE);
-        }
-        const q = `after_seq=${encodeURIComponent(String(after))}&limit=${limit}`;
-        const page = await api(`/agents/${encodeURIComponent(viewAid)}/chat/peers/${encodeURIComponent(chatPeer())}?${q}`);
+        const { after, limit } = computeChatRefreshQuery(chatScanned, chatStaleAfter(), PAGE);
+        const page = await api(buildChatPageURL(viewAid, peer, after, limit));
+        if (stopped || g !== gen || sel !== `c:${peer}`) return;
         const dirty = mergeChat(page.entries || []);
         const next = Number(page.scanned_to);
         if (Number.isFinite(next)) chatScanned = Math.max(chatScanned, next);
         if (dirty) paintChat('tail');
-        saveThreadSnap('c', chatPeer(), { entries: chatEntries, scanned: chatScanned });
+        saveThreadSnap('c', peer, { entries: chatEntries, oldestIdx: chatOldestIdx, scanned: chatScanned });
       } catch (_) { /* next */ }
     }
     if (sel === 'requests') paintRequests();
@@ -1810,31 +1927,68 @@ export function openGroupBubble(ctx, agent) {
       }
     }
     chatEntries = [...byKey.values()].sort((a, b) => (a.idx || 0) - (b.idx || 0));
+    if (chatEntries.length) {
+      const firstIdx = Number(chatEntries[0]?.idx) || 0;
+      if (firstIdx > 0) {
+        chatOldestIdx = chatOldestIdx > 0 ? Math.min(chatOldestIdx, firstIdx) : firstIdx;
+      }
+    }
     return dirty;
   }
 
   async function loadOlder() {
-    if (loadingOlder || oldestSeq <= 1 || !sel.startsWith('g:')) return;
-    loadingOlder = true;
-    const end = oldestSeq - 1;
-    const after = Math.max(0, end - PAGE);
-    const limit = end - after;
-    const prevH = threadEl.scrollHeight;
-    const prevT = threadEl.scrollTop;
-    try {
-      const page = await fetchEntries(groupId(), after, limit);
-      const n = entries.length;
-      mergeEntries(page.entries || []);
-      if (entries.length > n) {
-        paintGroup();
-        threadEl.scrollTop = prevT + (threadEl.scrollHeight - prevH);
-      }
-    } catch (_) { /* stop */ }
-    loadingOlder = false;
+    if (loadingOlder) return;
+    if (sel.startsWith('g:')) {
+      const range = olderPageRange(oldestSeq, PAGE);
+      if (!range) return;
+      loadingOlder = true;
+      const g = gen;
+      const id = groupId();
+      const prevH = threadEl.scrollHeight;
+      const prevT = threadEl.scrollTop;
+      try {
+        const page = await fetchEntries(id, range.after, range.limit);
+        if (stopped || g !== gen || sel !== `g:${id}`) {
+          loadingOlder = false;
+          return;
+        }
+        const n = entries.length;
+        mergeEntries(page.entries || []);
+        if (entries.length > n) {
+          paintGroup();
+          threadEl.scrollTop = prevT + (threadEl.scrollHeight - prevH);
+        }
+      } catch (_) { /* stop */ }
+      loadingOlder = false;
+      return;
+    }
+    if (sel.startsWith('c:')) {
+      const range = olderPageRange(chatOldestIdx, PAGE);
+      if (!range) return;
+      loadingOlder = true;
+      const g = gen;
+      const peer = chatPeer();
+      const prevH = threadEl.scrollHeight;
+      const prevT = threadEl.scrollTop;
+      try {
+        const page = await api(buildChatPageURL(viewAid, peer, range.after, range.limit));
+        if (stopped || g !== gen || sel !== `c:${peer}`) {
+          loadingOlder = false;
+          return;
+        }
+        const n = chatEntries.length;
+        mergeChat(page.entries || []);
+        if (chatEntries.length > n) {
+          paintChat();
+          threadEl.scrollTop = prevT + (threadEl.scrollHeight - prevH);
+        }
+      } catch (_) { /* stop */ }
+      loadingOlder = false;
+    }
   }
 
   function onScroll() {
-    if (sel.startsWith('g:') && threadEl.scrollTop < 24) loadOlder();
+    if ((sel.startsWith('g:') || sel.startsWith('c:')) && threadEl.scrollTop < 24) loadOlder();
   }
 
   function onThreadClick(ev) {
@@ -1923,13 +2077,35 @@ export function openGroupBubble(ctx, agent) {
     }
     const pin = pinThread(mode);
     const prevT = threadEl.scrollTop;
-    threadEl.innerHTML = renderChatThread(chatEntries, t, viewAid, chatPeer());
+    const hasUnstagedLocal = chatEntries.some((e) => e.dir === 'out' && e.status === 'local' && !e.staged);
+    const hintDismissed = (() => {
+      try { return localStorage.getItem('a2al.offline_post.hint_dismissed') === '1'; } catch (_) { return false; }
+    })();
+    const hintHtml = (hasUnstagedLocal && !hintDismissed)
+      ? `<div class="gb-custody-hint">
+          <span>${esc(t('chat.custody.jit_hint'))}</span>
+          <span class="gb-custody-hint-acts">
+            <button type="button" class="btn btn-secondary btn-xs" data-open-offline-post>${esc(t('chat.custody.jit_action'))}</button>
+            <button type="button" class="btn btn-ghost btn-xs" data-dismiss-cp-hint aria-label="${esc(t('common.close'))}">×</button>
+          </span>
+        </div>`
+      : '';
+    threadEl.innerHTML = renderChatThread(chatEntries, t, viewAid, chatPeer()) + hintHtml;
+    const openCp = threadEl.querySelector('[data-open-offline-post]');
+    if (openCp) openCp.onclick = () => openCustodyAgentModal(ctx, { aid: viewAid });
+    const disCp = threadEl.querySelector('[data-dismiss-cp-hint]');
+    if (disCp) {
+      disCp.onclick = () => {
+        try { localStorage.setItem('a2al.offline_post.hint_dismissed', '1'); } catch (_) { /* */ }
+        disCp.closest('.gb-custody-hint')?.remove();
+      };
+    }
     threadEl.scrollTop = pin ? threadEl.scrollHeight : prevT;
   }
 
   function paintChatInvite() {
     const peer = chatPeer();
-    const who = displayName(peer);
+    const who = displayName(peer, viewAid);
     const it = (contacts.in_pending || []).find((x) => x.peer === peer);
     const note = (it && it.note) || '';
     threadEl.innerHTML = `<div class="gb-invite">
@@ -2099,18 +2275,14 @@ function loadJSON(key, fallback) {
   }
 }
 
-function displayName(aid) {
-  return aliasOf(aid) || shortAid(aid);
+function displayName(aid, viewerAid = '') {
+  return displayNameOf(aid, { viewerAid });
 }
 
-function nameHTML(aid) {
-  const al = aliasOf(aid);
-  return al ? esc(al) : shortAidHTML(aid);
-}
-
-function initial(name) {
-  const s = String(name || '').trim();
-  return s ? [...s][0] : '?';
+function nameHTML(aid, viewerAid = '') {
+  const r = resolveDisplayName(aid, { viewerAid });
+  if (!r.isFallback) return esc(r.name);
+  return `<span class="gb-name-fallback" title="${esc(shortAid(aid))}">${esc(r.name)}</span>`;
 }
 
 function dayKey(ts) {
@@ -2194,7 +2366,7 @@ function renderThread(entries, t, mine) {
       prev = null;
     }
     if (isSys(e)) {
-      html += renderSys(e, t);
+      html += renderSys(e, t, mine);
       prev = e;
       continue;
     }
@@ -2210,7 +2382,6 @@ function renderThread(entries, t, mine) {
 
 function renderBubble(e, t, mine, clustered, byId) {
   const own = e.author === mine;
-  const name = displayName(e.author);
   let inner = '';
   if (isFileEntry(e) && e.ref) {
     const f = fileMeta(e);
@@ -2226,30 +2397,30 @@ function renderBubble(e, t, mine, clustered, byId) {
     const q = decodeBody(src);
     quote = `<div class="gb-quote">${q.text
       ? colorizeAtShortAids(q.text, [src.author, ...(src.to || [])])
-      : nameHTML(src.author)}</div>`;
+      : nameHTML(src.author, mine)}</div>`;
   }
   const mentions = (e.to || []).map((a) => {
-    const al = aliasOf(a);
-    return al ? `@${esc(al)}` : `@${shortAidHTML(a)}`;
+    const r = resolveDisplayName(a, { viewerAid: mine });
+    return !r.isFallback ? `@${esc(r.name)}` : `@${shortAidHTML(a)}`;
   }).join(' ');
   const copyBtn = `<button type="button" class="gb-act" data-copy-aid="${esc(e.author)}" title="${esc(t('common.copy'))}">⧉</button>`;
   const atBtn = `<button type="button" class="gb-act" data-mention="${esc(e.author)}" title="${esc(t('gb.mention'))}">@</button>`;
   const quoteBtn = `<button type="button" class="gb-act" data-quote="${esc(e.id)}" title="${esc(t('gb.quote'))}">↩</button>`;
   const head = clustered ? '' : `
     <div class="gb-meta">
-      <span class="gb-name">${nameHTML(e.author)}</span>
+      <span class="gb-name">${nameHTML(e.author, mine)}</span>
       ${copyBtn}${atBtn}${quoteBtn}
       <span class="gb-time">${esc(clock(e.ts))}</span>
     </div>`;
   const av = clustered
     ? '<div class="gb-av gb-av-sp"></div>'
-    : `<button type="button" class="gb-av" style="${aidAvStyle(e.author)}" data-mention="${esc(e.author)}" title="${esc(t('gb.mention'))}">${esc(initial(name))}</button>`;
+    : `<button type="button" class="gb-av aid-av-id" data-mention="${esc(e.author)}" title="${esc(t('gb.mention'))}">${aidIdenticonSvg(e.author)}</button>`;
   return `<div class="gb-row${own ? ' own' : ''}${clustered ? ' clustered' : ''}">
     ${own ? '' : av}
     <div class="gb-col">
       ${head}
       <div class="gb-bubble-wrap">
-        <div class="gb-bubble">${quote}${inner}${mentions ? `<div class="gb-to">${esc(mentions)}</div>` : ''}</div>
+        <div class="gb-bubble">${quote}${inner}${mentions ? `<div class="gb-to">${mentions}</div>` : ''}</div>
         ${clustered ? quoteBtn : ''}
       </div>
     </div>
@@ -2264,10 +2435,10 @@ function utf8ToBase64(s) {
   return btoa(bin);
 }
 
-function renderSys(e, t) {
-  const who = displayName(e.author);
+function renderSys(e, t, mine) {
+  const who = displayName(e.author, mine);
   const { text, target } = decodeBody(e);
-  const tgt = target ? displayName(target) : '';
+  const tgt = target ? displayName(target, mine) : '';
   const kind = e.kind || '';
   let msg = '';
   const vars = { who, target: tgt, text: text || '' };
@@ -2311,20 +2482,31 @@ function chatActErr(msg, t) {
   return chatRequestErr(s, t);
 }
 
+function extractPeerAid(raw) {
+  const s = String(raw || '').trim();
+  if (!s.startsWith('a2al://')) return s;
+  const rest = s.slice('a2al://'.length);
+  const q = rest.indexOf('?');
+  const host = (q >= 0 ? rest.slice(0, q) : rest).replace(/\/+$/, '');
+  return host.trim();
+}
+
 function chatEntryStale(prev, next) {
   if (prev.status !== next.status) return true;
+  if (!!prev.staged !== !!next.staged) return true;
   return JSON.stringify(prev.fetched || []) !== JSON.stringify(next.fetched || []);
 }
 
 function chatOutStatus(e, t, peer) {
   if (e.dir !== 'out') return '';
   if (e.kind === 'file') {
-    if (e.status === 'local') return t('chat.status.local');
+    if (e.status === 'local' && !e.staged) return t('chat.status.local');
     const fetched = Array.isArray(e.fetched) ? e.fetched : [];
     if (peer && fetched.includes(peer)) return t('chat.status.delivered');
     return t('chat.status.wait_peer');
   }
-  return e.status === 'local' ? t('chat.status.local') : '';
+  if (e.status === 'local' && !e.staged) return t('chat.status.local');
+  return '';
 }
 
 function renderChatThread(entries, t, mine, peer) {
@@ -2337,19 +2519,18 @@ function renderChatThread(entries, t, mine, peer) {
       prev = null;
     }
     const own = e.dir === 'out';
-    const name = displayName(own ? mine : e.author);
     const clustered = prev && prev.dir === e.dir
       && (Number(e.ts) - Number(prev.ts)) < CLUSTER_MS
       && dayKey(prev.ts) === dk;
+    const avAid = own ? mine : e.author;
     const head = clustered ? '' : `
       <div class="gb-meta">
-        <span class="gb-name">${nameHTML(own ? mine : e.author)}</span>
+        <span class="gb-name">${nameHTML(avAid, mine)}</span>
         <span class="gb-time">${esc(clock(e.ts))}</span>
       </div>`;
-    const avAid = own ? mine : e.author;
     const av = clustered
       ? '<div class="gb-av gb-av-sp"></div>'
-      : `<div class="gb-av" style="${aidAvStyle(avAid)}">${esc(initial(name))}</div>`;
+      : `<div class="gb-av aid-av-id">${aidIdenticonSvg(avAid)}</div>`;
     let body = colorizeAtShortAids(e.body || '', [mine, e.author, peer]);
     if (e.kind === 'file' && e.ref) {
       const label = e.name || e.ref;

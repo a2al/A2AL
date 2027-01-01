@@ -52,18 +52,25 @@ type Config struct {
 	MCPStdio bool
 }
 
+// ErrDataDirLocked is returned when another a2ald process or QuickSession
+// already holds the exclusive lock on the target data directory.
+var ErrDataDirLocked = errors.New("daemon: data directory is locked")
+
 // Daemon is the a2ald runtime.
 type Daemon struct {
-	dataDir   string
-	cfgPath   string
-	cfg       *config.Config
-	log       *slog.Logger
-	h         *host.Host
-	reg       *registry.Registry
-	nodeAddr  a2al.Address
-	regMu     sync.RWMutex
-	startedAt time.Time
-	lockFile  *os.File // held for process lifetime; released on Close/exit
+	dataDir     string
+	cfgPath     string
+	cfgMu       sync.RWMutex
+	turnApplyMu sync.Mutex // serializes host.UpdateTURNConfig without nesting cfgMu & host.turnCfgMu
+	cfg         *config.Config
+	log         *slog.Logger
+	h           *host.Host
+	reg         *registry.Registry
+	nodeAddr    a2al.Address
+	regMu       sync.RWMutex
+	startedAt   time.Time
+	lockFile    *os.File // held for process lifetime; released on Close/exit
+	syncOnly    bool     // internal: true only for short-lived SyncOnce orchestration (suppresses async background side-effects)
 
 	mcpOnce sync.Once
 	mcpSrv  *mcp.Server
@@ -74,6 +81,8 @@ type Daemon struct {
 
 	// casMapMu serializes load-modify-save of per-AID cas-map.json.
 	casMapMu sync.Mutex
+	// cardMu serializes load-modify-save of per-AID relation-card.json.
+	cardMu sync.Mutex
 
 	// casFlightMu guards casFlights (per-object-ID single-writer pull coordination).
 	casFlightMu  sync.Mutex
@@ -127,6 +136,8 @@ type Daemon struct {
 	alignMu     sync.Mutex
 	alignGroups map[alignGroupKey]*alignGroupState
 	alignPeers  map[alignPeerKey]*alignPeerState
+	// peerObs holds thin passive per-AID reachability facts (no state machine).
+	peerObs *peerObsBook
 	// logEdge gates repetitive group-align/center fail logs (internal/logedge).
 	logEdge *logedge.Gate
 	// centerBuckets rate-limits center-initiated pushes per local AID,
@@ -145,9 +156,12 @@ type Daemon struct {
 	// as soon as a hub connects.
 	pendingSignalRepublish atomic.Bool
 
-	demo         *demoManager // built-in demo capability server (per-agent)
-	gatewayConns atomic.Int64 // active gateway QUIC conns (direct + ICE)
-	sessions     sync.Map     // int (daemon-side TCP source port) → *sessionInfo
+	demo                 *demoManager // built-in demo capability server (per-agent)
+	gatewayConns         atomic.Int64 // active gateway QUIC conns (direct + ICE)
+	activeReverseStreams atomic.Int64 // in-flight reverse protocol streams on outbound pooled conns
+	lastReverseActivity  atomic.Int64 // UnixNano of last reverse stream open/completion
+	syncOpenedConn       atomic.Bool  // true when a SyncOnce run opened >=1 outbound pooled conn
+	sessions             sync.Map     // int (daemon-side TCP source port) → *sessionInfo
 
 	// connPool caches outbound Mode A data-plane QUIC connections for execFetch
 	// and execConnect / execTunnelOpen. Connections are established on demand
@@ -199,6 +213,7 @@ type Daemon struct {
 	testPublishEndpointForAgent func(ctx context.Context, agentAddr a2al.Address, seq uint64, ttl uint32) error
 	testResolveEndpoint         func(ctx context.Context, target a2al.Address) (*protocol.EndpointRecord, error)
 	testRepublishAgentServices  func(ctx context.Context, e *registry.Entry)
+	testAgentStartupDelay       time.Duration // if > 0, overrides initialAutoPublish 60s+jitter agent delay in tests
 
 	beacon *beaconManager
 
@@ -226,10 +241,19 @@ type Daemon struct {
 	// groups manages local Group (Comm) replicas.
 	groups *GroupManager
 
-	chats *chatManager
+	chats   *chatManager
+	custody *custodyManager
 
 	// chatDeliverHook, if set, replaces chatDeliver (tests).
 	chatDeliverHook func(ctx context.Context, local, remote a2al.Address, kind string, body []byte, persist bool) (EnvelopeResult, error)
+
+	// apiListenHook, if set, replaces net.Listen for the REST API server (tests).
+	apiListenHook func(network, address string) (net.Listener, error)
+
+	// boundAPIAddr records the resolved TCP listener address when the configured
+	// APIAddr uses ephemeral port :0. Protected by cfgMu so declared d.cfg.APIAddr
+	// is never mutated or persisted with runtime observations.
+	boundAPIAddr string
 
 	pathSettlersMu sync.Mutex
 	pathSettlers   []pathSettler
@@ -242,7 +266,22 @@ type Daemon struct {
 }
 
 // APIAddr returns the REST API / Web UI listen address from the loaded config.
-func (d *Daemon) APIAddr() string { return d.cfg.APIAddr }
+func (d *Daemon) APIAddr() string { return d.effectiveAPIAddr() }
+
+func (d *Daemon) effectiveAPIAddr() string {
+	if d == nil {
+		return ""
+	}
+	d.cfgMu.RLock()
+	defer d.cfgMu.RUnlock()
+	if d.boundAPIAddr != "" {
+		return d.boundAPIAddr
+	}
+	if d.cfg != nil {
+		return strings.TrimSpace(d.cfg.APIAddr)
+	}
+	return ""
+}
 
 // allAgentKeys returns DHT keys for the node identity and all registered agents.
 func (d *Daemon) allAgentKeys() []a2al.NodeID {
@@ -337,6 +376,7 @@ func New(cfg Config) (*Daemon, error) {
 		ICESTUNURLs:      nodeCfg.ICESTUNURLs,
 		ICETURNURLs:      nodeCfg.ICETURNURLs,
 		TURNServers:      toHostTURNServers(nodeCfg.TURNServers),
+		InboundRelay:     host.InboundRelayMode(nodeCfg.InboundRelay),
 		ICEPublishTurns:  nodeCfg.ICEPublishTurns,
 		Logger:           log,
 		SeenPeersPath:    filepath.Join(cfg.DataDir, "seen_peers.dat"),
@@ -363,6 +403,7 @@ func New(cfg Config) (*Daemon, error) {
 		hitchInFlight:    make(map[a2al.Address]struct{}),
 		alignGroups:      make(map[alignGroupKey]*alignGroupState),
 		alignPeers:       make(map[alignPeerKey]*alignPeerState),
+		peerObs:          newPeerObsBook(),
 		logEdge:          &logedge.Gate{Repeat: alignFailLogRepeat},
 		mboxStoreStop:    make(chan struct{}),
 		bus:              NewEventBus(log),
@@ -381,6 +422,14 @@ func New(cfg Config) (*Daemon, error) {
 	d.initAddressBook()
 	d.groups = newGroupManager(cfg.DataDir, log)
 	d.initChat()
+	d.registerPathSettler(d.settleGroupLive)
+	d.initCard()
+	if cfg.DataDir != "" {
+		if err := h.EnablePeerPubkeyPersistence(filepath.Join(cfg.DataDir, "peer_pubkeys.json")); err != nil {
+			log.Warn("peer_pubkeys: load failed", "err", err)
+		}
+	}
+	d.initCustody()
 	d.aclIP = newACLIPGate()
 	h.SetDecideAccess(func(local, remote a2al.Address, secret string, src net.Addr) bool {
 		return d.decideAccess(local, remote, secret, src, accessService)
@@ -388,7 +437,7 @@ func New(cfg Config) (*Daemon, error) {
 	// connPool dial: user paths race impression∥network via ConnectUserFor;
 	// auto paths keep ConnectFromRecordFor. nodeAddr is a registered agent.
 	d.connPool = newModeAConnPool(func(ctx context.Context, local, remote a2al.Address, er *protocol.EndpointRecord, noRelay bool, user bool) (quic.Connection, bool, error) {
-		opts := host.DialOptions{DisableRelay: noRelay}
+		opts := host.DialOptions{DisableRelay: noRelay, SkipNoAgentRetry: !user}
 		if user {
 			return h.ConnectUserFor(ctx, local, remote, er, opts)
 		}
@@ -396,9 +445,20 @@ func New(cfg Config) (*Daemon, error) {
 	}, log)
 	d.inboundConns = newInboundConnRegistry()
 	d.connPool.setOnConnCached(func(local, remote a2al.Address, conn quic.Connection) {
+		h.CacheVerifiedConnPubkey(remote, conn)
 		go d.serveDialerReverseConn(local, remote, conn)
 	})
 	d.connPool.setOnLive(d.notePathLive)
+	d.connPool.nowFn = func() time.Time {
+		if d.peerObs != nil {
+			return d.peerObs.now()
+		}
+		return time.Now()
+	}
+	d.connPool.setOnDialFail(d.observeDialFail)
+	if h.Node() != nil {
+		h.Node().SetOnEndpointObserved(d.observeEndpointRecord)
+	}
 	h.SetBidirectionalStreams(true)
 	d.tunnels = newTunnelRegistry()
 	if tlsCfg, err := loadOrCreateTunnelTLS(cfg.DataDir); err != nil {
@@ -437,17 +497,34 @@ func (d *Daemon) networkHealthy() bool {
 func toHostTURNServers(cfgs []config.TURNServerConfig) []host.TURNServer {
 	out := make([]host.TURNServer, 0, len(cfgs))
 	for _, c := range cfgs {
+		var urlsCopy []string
+		if len(c.URLs) > 0 {
+			urlsCopy = append([]string(nil), c.URLs...)
+		}
+		var headersCopy map[string]string
+		if len(c.Headers) > 0 {
+			headersCopy = make(map[string]string, len(c.Headers))
+			for k, v := range c.Headers {
+				headersCopy[k] = v
+			}
+		}
 		ts := host.TURNServer{
 			URL:           c.URL,
+			URLs:          urlsCopy,
 			Username:      c.Username,
 			Credential:    c.Credential,
 			CredentialURL: c.CredentialURL,
+			Method:        c.Method,
+			Headers:       headersCopy,
+			Body:          c.Body,
+			TTLSeconds:    c.TTLSeconds,
+			SignAID:       c.SignAID,
 		}
 		switch c.CredentialType {
 		case "hmac":
 			ts.CredentialType = host.TURNCredentialHMAC
-		case "rest_api":
-			ts.CredentialType = host.TURNCredentialRESTAPI
+		case "http", "rest_api":
+			ts.CredentialType = host.TURNCredentialHTTP
 		default: // "static" or empty
 			ts.CredentialType = host.TURNCredentialStatic
 		}
@@ -460,6 +537,52 @@ func toHostTURNServers(cfgs []config.TURNServerConfig) []host.TURNServer {
 // cache and config on return.
 func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 	var closeSignalHub func()
+	defer func() {
+		if closeSignalHub != nil {
+			closeSignalHub()
+		}
+		d.closeCustody()
+		d.tunnels.closeAll()
+		d.connPool.Close()
+		savePeersCache(filepath.Join(d.dataDir, "peers.cache"), d.h, d.log)
+		_ = d.h.Close()
+		if d.groups != nil {
+			d.groups.CloseAll()
+		}
+		if d.chats != nil {
+			d.chats.closeAll()
+		}
+		_ = d.lockFile.Close() // release data-dir exclusive lock
+	}()
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+
+	// Bind the HTTP API listener before starting DHT/ICE/NAT or demo servers so
+	// port conflicts (EADDRINUSE) fail fast without half-starting the network or
+	// wiping peers.cache.
+	var apiLn net.Listener
+	if !mcpStdio {
+		listen := net.Listen
+		if d.apiListenHook != nil {
+			listen = d.apiListenHook
+		}
+		d.cfgMu.RLock()
+		cfgAPIAddr := strings.TrimSpace(d.cfg.APIAddr)
+		d.cfgMu.RUnlock()
+		ln, err := listen("tcp", cfgAPIAddr)
+		if err != nil {
+			return fmt.Errorf("daemon: listen api %s: %w", cfgAPIAddr, err)
+		}
+		apiLn = ln
+		defer func() { _ = apiLn.Close() }()
+		if _, port, perr := net.SplitHostPort(cfgAPIAddr); perr == nil && port == "0" {
+			d.cfgMu.Lock()
+			d.boundAPIAddr = apiLn.Addr().String()
+			d.cfgMu.Unlock()
+		}
+	}
+
 	if addr := resolveSignalListenAddr(d.cfg); addr != "" {
 		hub, err := signaling.ListenHub(addr)
 		if err != nil {
@@ -471,16 +594,6 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 			d.log.Info("signal hub listening", "addr", hub.Addr().String())
 		}
 	}
-	defer func() {
-		if closeSignalHub != nil {
-			closeSignalHub()
-		}
-		d.tunnels.closeAll()
-		d.connPool.Close()
-		savePeersCache(filepath.Join(d.dataDir, "peers.cache"), d.h, d.log)
-		_ = d.h.Close()
-		_ = d.lockFile.Close() // release data-dir exclusive lock
-	}()
 
 	// Initialise persistent mailbox store.
 	storePath := filepath.Join(d.dataDir, "mailbox_store.cbor")
@@ -504,12 +617,13 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 	// store from the DHT; it must never consume, or the agent's own poll would
 	// come back empty for messages the daemon already read and threw away.
 	d.subMgr = newSubscriptionManager(func(aid a2al.Address) {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		pctx, cancel := context.WithTimeout(runCtx, 30*time.Second)
 		defer cancel()
-		if _, err := d.refreshMailbox(ctx, aid); err != nil {
+		if _, err := d.refreshMailbox(pctx, aid); err != nil {
 			d.log.Debug("subMgr refresh", "aid", aid.String(), "err", err)
 		}
 	})
+	defer d.subMgr.Close()
 
 	// Mirror all EventBus events into the per-AID ring log.
 	// The ring log survives transient SSE disconnects and is the source
@@ -520,7 +634,7 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 			defer cancel()
 			for {
 				select {
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					return
 				case evt, ok := <-ch:
 					if !ok {
@@ -538,12 +652,13 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 			}
 		}()
 	}
-	d.startWakeBridge(ctx)
+	d.startWakeBridge(runCtx)
 
+	apiDisplay := d.effectiveAPIAddr()
 	d.log.Info("a2ald starting",
 		"node_aid", d.nodeAddr.String(),
 		"dht", d.cfg.ListenAddr,
-		"api", d.cfg.APIAddr,
+		"api", apiDisplay,
 	)
 
 	// Re-register persisted agents (fast, local).
@@ -575,7 +690,7 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 		}
 	}
 
-	netCtx, netCancel := context.WithCancel(ctx)
+	netCtx, netCancel := context.WithCancel(runCtx)
 	defer netCancel()
 
 	// Network init runs fully in the background: bootstrap → initial publish →
@@ -618,7 +733,7 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 			"dht", d.cfg.ListenAddr,
 			"node_aid", d.nodeAddr.String(),
 		)
-		if err := d.mcpInstance().Run(ctx, mcp.NewStdioTransport()); mcpRunErr(err) {
+		if err := d.mcpInstance().Run(runCtx, mcp.NewStdioTransport()); mcpRunErr(err) {
 			return err
 		}
 		return nil
@@ -626,33 +741,42 @@ func (d *Daemon) Run(ctx context.Context, mcpStdio bool) error {
 
 	mux := d.routes()
 	srv := &http.Server{
-		Addr:              d.cfg.APIAddr,
+		Addr:              apiDisplay,
 		Handler:           mux,
+		BaseContext:       func(net.Listener) context.Context { return runCtx },
 		ReadHeaderTimeout: 10 * time.Second,
 		// ReadTimeout/WriteTimeout would also bound SSE and object ingest.
 		// Idle keep-alive is IdleTimeout; header slowloris is ReadHeaderTimeout.
 		IdleTimeout: 120 * time.Second,
 	}
+	srvErr := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			d.log.Error("http server", "err", err)
+		if err := srv.Serve(apiLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			srvErr <- err
 		}
 	}()
 
 	d.log.Info("a2ald ready",
-		"api", d.cfg.APIAddr,
-		"browser", "http://"+d.cfg.APIAddr,
+		"api", apiDisplay,
+		"browser", "http://"+apiDisplay,
 		"dht", d.cfg.ListenAddr,
 		"node_aid", d.nodeAddr.String(),
 	)
 
-	<-ctx.Done()
-	d.log.Info("shutting down")
+	var runErr error
+	select {
+	case <-ctx.Done():
+		d.log.Info("shutting down")
+	case err := <-srvErr:
+		d.log.Error("http server exited unexpectedly; stopping daemon", "err", err)
+		runErr = fmt.Errorf("daemon: http server: %w", err)
+	}
+	runCancel()
 	netCancel()
 	shctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer scancel()
 	_ = srv.Shutdown(shctx)
-	return nil
+	return runErr
 }
 
 func loadConfig(cfgPath, dataDir string) (config.Config, error) {
@@ -665,9 +789,6 @@ func loadConfig(cfgPath, dataDir string) (config.Config, error) {
 		}
 		cfg = loaded
 		config.ApplyEnv(&cfg)
-	}
-	if cfg.KeyDir == "" {
-		cfg.KeyDir = filepath.Join(dataDir, "keys")
 	}
 	return cfg, nil
 }
@@ -687,6 +808,9 @@ func savePeersCache(path string, h *host.Host, log *slog.Logger) {
 		}
 		seen[s] = struct{}{}
 		strs = append(strs, s)
+	}
+	if len(strs) == 0 {
+		return
 	}
 	if err := peerscache.Save(path, strs); err != nil {
 		log.Warn("peers.cache save", "err", err)

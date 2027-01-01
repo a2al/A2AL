@@ -46,6 +46,7 @@ func newTestDaemon(t *testing.T) *Daemon {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = h.Close() })
+	_ = h.EnablePeerPubkeyPersistence(filepath.Join(dir, "peer_pubkeys.json"))
 	reg, err := registry.Load(filepath.Join(dir, "agents.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +69,7 @@ func newTestDaemon(t *testing.T) *Daemon {
 		mboxStoreStop:    make(chan struct{}),
 		bus:              NewEventBus(slog.New(slog.NewTextHandler(io.Discard, nil))),
 		tunnels:          newTunnelRegistry(),
+		peerObs:          newPeerObsBook(),
 		logEdge:          &logedge.Gate{Repeat: alignFailLogRepeat},
 	}
 	d.initRemoteAdmin()
@@ -84,8 +86,21 @@ func newTestDaemon(t *testing.T) *Daemon {
 		go d.serveDialerReverseConn(local, remote, conn)
 	})
 	d.connPool.setOnLive(d.notePathLive)
+	d.connPool.nowFn = func() time.Time {
+		if d.peerObs != nil {
+			return d.peerObs.now()
+		}
+		return time.Now()
+	}
+	d.connPool.setOnDialFail(d.observeDialFail)
+	if h.Node() != nil {
+		h.Node().SetOnEndpointObserved(d.observeEndpointRecord)
+	}
 	h.SetBidirectionalStreams(true)
 	d.initChat()
+	d.registerPathSettler(d.settleGroupLive)
+	d.initCard()
+	d.initCustody()
 	return d
 }
 
@@ -678,4 +693,81 @@ func TestAPI_aidProxy_auth(t *testing.T) {
 			t.Fatalf("WebUI root should stay accessible without token: want 200, got %d", resp.StatusCode)
 		}
 	})
+}
+
+func TestAPI_ConnectAndTunnel_RelayQuotaExceeded402(t *testing.T) {
+	d := newTestDaemon(t)
+	remote := d.nodeAddr
+	if err := d.h.PublishEndpoint(context.Background(), 1, 300); err != nil {
+		t.Fatalf("PublishEndpoint: %v", err)
+	}
+	d.connPool = newModeAConnPool(func(context.Context, a2al.Address, a2al.Address, *protocol.EndpointRecord, bool, bool) (quic.Connection, bool, error) {
+		return nil, false, &host.RelayQuotaError{
+			Message:  "monthly quota exhausted",
+			TopupURL: "https://pay.example/topup",
+			Pay:      []string{"lightning:lnbc1test"},
+		}
+	}, d.log)
+
+	srv := httptest.NewServer(d.routes())
+	defer srv.Close()
+
+	for _, path := range []string{"/connect/" + remote.String(), "/tunnel/" + remote.String()} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusPaymentRequired {
+			t.Fatalf("%s status = %d, want 402 (body=%s)", path, resp.StatusCode, body)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatalf("%s invalid json %q: %v", path, body, err)
+		}
+		if got["error"] != "relay_quota_exceeded" || len(got) != 1 {
+			t.Fatalf("%s body = %v, want exact {\"error\":\"relay_quota_exceeded\"}", path, got)
+		}
+	}
+}
+
+func TestAPI_PatchConfig_InboundRelay(t *testing.T) {
+	d := newTestDaemon(t)
+	srv := httptest.NewServer(d.routes())
+	defer srv.Close()
+
+	// Valid inbound_relay update hot-reloads without requiring restart.
+	req, _ := http.NewRequest(http.MethodPatch, srv.URL+"/config", strings.NewReader(`{"inbound_relay":"provide"}`))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		OK              bool     `json:"ok"`
+		RestartRequired []string `json:"restart_required"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&res)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !res.OK {
+		t.Fatalf("patch inbound_relay=provide: status=%d res=%+v", resp.StatusCode, res)
+	}
+	if len(res.RestartRequired) != 0 {
+		t.Fatalf("expected hot-reload (empty restart_required) for inbound_relay, got %v", res.RestartRequired)
+	}
+
+	// Invalid inbound_relay returns 400.
+	badReq, _ := http.NewRequest(http.MethodPatch, srv.URL+"/config", strings.NewReader(`{"inbound_relay":"bogus"}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := http.DefaultClient.Do(badReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("patch invalid inbound_relay status = %d, want 400", badResp.StatusCode)
+	}
 }

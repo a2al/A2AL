@@ -69,6 +69,10 @@ func pickPublishAID(c *Client, flagAID string) (string, error) {
 }
 
 func cmdStatus(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al status [--json] [--quiet]\n  Show daemon status and registered local agent AIDs (--json nests daemon fields under .status and agents under .agents).")
+		return
+	}
 	if len(args) != 0 {
 		fatalf("usage: a2al status")
 	}
@@ -167,6 +171,10 @@ func pendingHitchCount(st map[string]any, aid, key string) int {
 }
 
 func cmdRegister(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al register [--no-publish] [--service-tcp <host:port>] [--save-master <file>] [--ethereum] [--eth-key <hex>]\n  Register a new agent identity (publishes endpoints by default; pass --no-publish for stealth mode).")
+		return
+	}
 	var eth, noPub bool
 	var serviceTCP, saveMaster, ethKey string
 	for i := 0; i < len(args); i++ {
@@ -436,6 +444,10 @@ func registerEthereum(c *Client, g globalOpts, serviceTCP, ethKey string, noPub 
 }
 
 func cmdPublish(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al publish <service> [--aid <aid>] [--from <url>] [--name <name>] [--brief <text>] [--url <url>] [--proto <p>] [--tag <t>] [--ttl <sec>] [-y]\n  Publish a searchable Capability tag (separate from 'a2al agents publish <aid>', which announces AID endpoints).")
+		return
+	}
 	if len(args) < 1 {
 		fatalf("usage: a2al publish <service> [flags]  (e.g. lang.translate, gen.image)")
 	}
@@ -581,6 +593,10 @@ func termTTY() bool {
 }
 
 func cmdUnpublish(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al unpublish <service> [--aid <aid>]")
+		return
+	}
 	if len(args) < 1 {
 		fatalf("usage: a2al unpublish <service> [--aid …]")
 	}
@@ -612,6 +628,10 @@ func cmdUnpublish(c *Client, g globalOpts, args []string) {
 }
 
 func cmdSearch(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al search <service> [<service>...] [--filter-protocol <p>] [--filter-tag <t>]")
+		return
+	}
 	if len(args) < 1 {
 		fatalf("usage: a2al search <service> [<service>…] [--filter-protocol …] [--filter-tag …]  (e.g. lang.translate)")
 	}
@@ -734,6 +754,10 @@ func cmdSearch(c *Client, g globalOpts, args []string) {
 }
 
 func cmdInfo(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al info <remote-aid>\n  Resolve a remote AID and attempt to fetch its HTTP agent card (only present if the peer exposes HTTP).")
+		return
+	}
 	if len(args) != 1 {
 		fatalf("usage: a2al info <remote-aid>")
 	}
@@ -828,6 +852,10 @@ func tryFetchCard(c *Client, remoteAID string) (*topicDraft, string, error) {
 }
 
 func cmdGet(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al get <remote-aid> <path> [--header \"K: V\"] [--local-aid <aid>] [--access-token <tok>]")
+		return
+	}
 	if len(args) < 2 {
 		fatalf("usage: a2al get <remote-aid> <path> [--header …] [--local-aid …]")
 	}
@@ -842,6 +870,10 @@ func cmdGet(c *Client, g globalOpts, args []string) {
 }
 
 func cmdPost(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al post <remote-aid> <path> [-d <data|@file>] [--header \"K: V\"] [--local-aid <aid>] [--access-token <tok>]")
+		return
+	}
 	if len(args) < 2 {
 		fatalf("usage: a2al post <remote-aid> <path> [-d …] [--header …]")
 	}

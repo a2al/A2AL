@@ -58,6 +58,10 @@ func (k netKind) String() string {
 }
 
 func cmdDoctor(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al doctor [--json] [--quiet]\n  Run local diagnostics on this daemon (use when you may be talking to the wrong daemon; not a network gate).")
+		return
+	}
 	if len(args) != 0 {
 		fatalf("usage: a2al doctor")
 	}

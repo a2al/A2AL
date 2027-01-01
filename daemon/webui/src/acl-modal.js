@@ -1,4 +1,5 @@
-import { esc, shortAid, aliasOf, ensureAlias } from './util.js';
+import { esc, shortAid } from './util.js';
+import { displayNameOf } from './identity-names.js';
 
 function renderNamed(items, emptyText) {
   const named = (items || []).filter((e) => e.aid);
@@ -19,7 +20,7 @@ function joinEntry(items) {
 /** Open the local ACL editor for one agent (holder's door, not Discover). */
 export function openACLModal(ctx, agent) {
   const { t, api, toast, openModal, onRefresh } = ctx;
-  const alias = aliasOf(agent.aid) || ensureAlias(agent.aid);
+  const alias = displayNameOf(agent.aid);
 
   openModal({
     title: t('acl.modal.title'),

@@ -198,12 +198,59 @@ func (d *Daemon) serveGatewayConn(ctx context.Context, ac *host.AgentConn) {
 	// Stream 0 has already been consumed inside acceptICEToQUIC's onConn
 	// callback for winner selection.  Those callers invoke
 	// serveResolvedGatewayConn directly to skip this step.
+	allowDHTFallback := ac.Local == d.nodeAddr && ac.Remote != (a2al.Address{})
 	csCtx, csCancel := context.WithTimeout(ctx, gatewayHandshakeTimeout)
-	if local, err := d.h.ResolveInboundAgent(csCtx, ac.Connection); err == nil {
+	local, rawDHT, err := d.h.ResolveInboundAgentOrDHT(csCtx, ac.Connection, allowDHTFallback)
+	csCancel()
+	if err == nil && len(rawDHT) > 0 {
+		if d.tryAdoptNodeAddrStream0DHT(ac, rawDHT) {
+			// Ownership transferred to Mode B DHTpunchPool. Return BEFORE
+			// serveResolvedGatewayConn so its deferred CloseWithError does not
+			// kill the adopted connection while gatewayAcceptLoop still releases
+			// its gatewayConns slot cleanly.
+			return
+		}
+		d.log.Debug("gateway: rejected non-a2r stream 0 on nodeAddr",
+			"remote_aid", ac.Remote.String())
+		_ = ac.CloseWithError(1, "invalid stream 0")
+		return
+	}
+	if err == nil {
 		ac.Local = local
 	}
-	csCancel()
 	d.serveResolvedGatewayConn(ctx, ac)
+}
+
+// tryAdoptNodeAddrStream0DHT cryptographically verifies a non-a2r* Stream 0
+// payload received on nodeAddr as a signed DHT RPC from the mTLS-authenticated
+// remote peer. On success it adopts the QUIC connection into DHTpunchPool FIRST
+// (so any synchronous DHT reply routes back over the exact same QUIC connection)
+// and then injects the message into the DHT node.
+func (d *Daemon) tryAdoptNodeAddrStream0DHT(ac *host.AgentConn, raw []byte) bool {
+	if ac.Local != d.nodeAddr || ac.Remote == (a2al.Address{}) {
+		return false
+	}
+	n := d.h.Node()
+	if n == nil {
+		return false
+	}
+	dec, err := protocol.VerifyAndDecode(raw)
+	if err != nil {
+		return false
+	}
+	if dec.SenderAddr != ac.Remote {
+		d.log.Warn("gateway: stream 0 dht sender mismatch with mTLS peer",
+			"mtls_remote", ac.Remote.String(),
+			"dht_sender", dec.SenderAddr.String())
+		return false
+	}
+	if !d.h.AdoptInboundDHTConn(ac.Remote, ac.Connection) {
+		return false
+	}
+	n.InjectReceived(raw, ac.Connection.RemoteAddr())
+	d.log.Debug("gateway: adopted nodeAddr stream 0 into Mode B punch pool",
+		"remote_aid", ac.Remote.String())
+	return true
 }
 
 // serveResolvedGatewayConn is the second half of connection serving: registry
@@ -249,11 +296,14 @@ func (d *Daemon) serveResolvedGatewayConn(ctx context.Context, ac *host.AgentCon
 	}
 
 	defer ac.CloseWithError(0, "gateway closed")
+	if d.h != nil && ac.Remote != (a2al.Address{}) {
+		d.h.CacheVerifiedConnPubkey(ac.Remote, ac.Connection)
+	}
 	if d.inboundConns != nil && d.h != nil && d.h.PeerBidirectional(ac.Connection) &&
 		ac.Remote != (a2al.Address{}) && d.inboundSNIMatchesLocal(ac) {
-		d.inboundConns.put(ac.Local, ac.Remote, ac.Connection)
+		d.inboundConns.put(ac.Local, ac.Remote, ac.Connection, ac.IsRelayed)
 		defer d.inboundConns.delete(ac.Local, ac.Remote, ac.Connection)
-		d.notePathLive(ac.Local, ac.Remote)
+		d.noteInboundPathLive(ac.Local, ac.Remote)
 	}
 	var streamCount atomic.Int64
 	for {
@@ -296,6 +346,9 @@ func (d *Daemon) initStreamTable() {
 		protocol.MagicEnvelope: func(ac *host.AgentConn, str quic.Stream, _ string) {
 			d.acceptEnvelope(ac, str)
 		},
+		protocol.MagicCustody: func(ac *host.AgentConn, str quic.Stream, _ string) {
+			d.acceptCustody(ac, str)
+		},
 	}
 }
 
@@ -309,7 +362,52 @@ func (d *Daemon) streamHandler(magic string) inboundMagicHandler {
 // Service streams (a2s1) and bare HTTP/TCP payloads are permanently excluded:
 // reverse borrowing never exposes service_tcp.
 var reverseAllowedMagics = map[string]bool{
-	protocol.MagicEnvelope: true,
+	protocol.MagicEnvelope:  true,
+	protocol.MagicGroupSync: true,
+	protocol.MagicCAS:       true,
+}
+
+// reverseTouchInterval throttles how often active write progress on a reverse
+// stream refreshes the dialer's modeAConnPool lastUsed timestamp.
+const reverseTouchInterval = 30 * time.Second
+
+// reverseTouchStream wraps a reverse-accepted quic.Stream so real outbound
+// byte writes (e.g. serving a >5 min CAS file to an acceptor that cannot redial
+// an unpublished dialer) keep the dialer's pooled connection alive without
+// retaining the pool slot or letting a stalled Slowloris stream pin it.
+type reverseTouchStream struct {
+	quic.Stream
+	pool      *modeAConnPool
+	conn      quic.Connection
+	interval  time.Duration
+	lastTouch atomic.Int64 // UnixNano
+}
+
+func newReverseTouchStream(str quic.Stream, pool *modeAConnPool, conn quic.Connection, interval time.Duration) *reverseTouchStream {
+	s := &reverseTouchStream{
+		Stream:   str,
+		pool:     pool,
+		conn:     conn,
+		interval: interval,
+	}
+	s.lastTouch.Store(time.Now().UnixNano())
+	return s
+}
+
+func (s *reverseTouchStream) Write(p []byte) (int, error) {
+	n, err := s.Stream.Write(p)
+	if n > 0 && s.pool != nil && s.conn != nil {
+		now := time.Now().UnixNano()
+		prev := s.lastTouch.Load()
+		interval := s.interval
+		if interval <= 0 {
+			interval = reverseTouchInterval
+		}
+		if now-prev >= int64(interval) && s.lastTouch.CompareAndSwap(prev, now) {
+			s.pool.touchConn(s.conn)
+		}
+	}
+	return n, err
 }
 
 // inboundSNIMatchesLocal verifies that the TLS certificate identity presented
@@ -357,9 +455,16 @@ func (d *Daemon) serveDialerReverseConn(local, remote a2al.Address, conn quic.Co
 			continue
 		}
 		streamCount.Add(1)
+		d.activeReverseStreams.Add(1)
+		d.lastReverseActivity.Store(time.Now().UnixNano())
+		wrapped := newReverseTouchStream(str, d.connPool, conn, reverseTouchInterval)
 		go func() {
-			defer streamCount.Add(-1)
-			d.dispatchWhitelistedStream(ac, str, reverseAllowedMagics)
+			defer func() {
+				d.lastReverseActivity.Store(time.Now().UnixNano())
+				d.activeReverseStreams.Add(-1)
+				streamCount.Add(-1)
+			}()
+			d.dispatchWhitelistedStream(ac, wrapped, reverseAllowedMagics)
 		}()
 	}
 }

@@ -46,9 +46,29 @@ const (
 	queryUnknownInterval = 200 * time.Millisecond
 
 	// queryBadInterval is the minimum time between successive bad-track slot launches.
-	// Keeps bad-node probing intentionally slow and opportunistic.
+	// Keeps bad-node probing slow and opportunistic.
 	queryBadInterval = time.Second
 )
+
+// findInflightCeiling bounds a shared in-flight FindRecords query while at
+// least one waiter remains attached (preventing unbounded queries when a caller
+// passes context.Background()). When the last waiter exits early, the shared
+// query is canceled immediately instead of waiting for this ceiling.
+var findInflightCeiling = 30 * time.Second
+
+type findRecordsKey struct {
+	target  a2al.NodeID
+	recType uint8
+}
+
+type findRecordsCall struct {
+	done         chan struct{}
+	cancel       context.CancelFunc
+	waiters      int
+	recs         []protocol.SignedRecord
+	nodesQueried int
+	err          error
+}
 
 // track constants identify which candidate pool a slotRes came from.
 const (
@@ -57,7 +77,7 @@ const (
 	trackBad     = 2
 )
 
-// Query runs iterative FIND_NODE / FIND_VALUE (spec Step 8).
+// Query runs iterative FIND_NODE / FIND_VALUE.
 type Query struct {
 	n       *Node
 	Alpha   int           // retained for API compatibility; slot engine uses queryAlpha
@@ -285,7 +305,7 @@ func (q *Query) runIterQuery(
 		if id == n.nid {
 			return
 		}
-		// §12: exclude nodes with an in-flight punch attempt from all tracks.
+		// Exclude nodes with an in-flight punch attempt from all tracks.
 		// They are not yet reachable via any path; occupying a slot would block
 		// useful candidates and produce guaranteed failures.
 		if n.IsPunching(id) {
@@ -334,8 +354,8 @@ func (q *Query) runIterQuery(
 
 	// For AggregateRecords (hitThreshold==0) seed hitMerged with locally-cached
 	// records so they appear in the output alongside network results even when
-	// no remote node returns them.  The fast path is intentionally removed for
-	// AggregateRecords: the network query always runs to discover new publishers.
+	// no remote node returns them. The network query always runs without a
+	// local-cache fast path so new publishers are discovered.
 	if findValue && hitThreshold == 0 {
 		now := time.Now()
 		for _, rec := range filterRecordsAuth(n, target, n.store.GetAll(target, recType, now), now) {
@@ -375,7 +395,7 @@ func (q *Query) runIterQuery(
 			recs, nodes, rpcErr := n.findValueWithNodesForID(pctx, id, addr, target, recType, hitThreshold == 0)
 			base.rtt = time.Since(t0)
 			if rpcErr != nil {
-				// Phase 6 (查询引擎, Lowest): bad-track RPC failure → speculative punch.
+				// Bad-track RPC failure → speculative punch (lowest priority).
 				if track == trackBad {
 					if er := n.lookupEndpointRecord(id); er != nil {
 						n.triggerPunch(id, er, PunchPriorityLowest)
@@ -391,7 +411,7 @@ func (q *Query) runIterQuery(
 			nodes, rpcErr := n.findNodeForID(pctx, id, addr, target)
 			base.rtt = time.Since(t0)
 			if rpcErr != nil {
-				// Phase 6 (查询引擎, Lowest): bad-track RPC failure → speculative punch.
+				// Bad-track RPC failure → speculative punch (lowest priority).
 				if track == trackBad {
 					if er := n.lookupEndpointRecord(id); er != nil {
 						n.triggerPunch(id, er, PunchPriorityLowest)
@@ -597,10 +617,13 @@ mainLoop:
 	}
 
 	if findValue && len(outRecs) == 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, outNodes, err
+		}
 		return nil, outNodes, ErrNoMatchingRecords
 	}
 
-	// Path caching (Direction B): after a successful FindRecords network query,
+	// Path caching: after a successful FindRecords network query,
 	// cache the found records at the XOR-closest path node that responded but
 	// had no record.  For sovereign records a publisher Ping verifies the record
 	// is still live before spreading it; non-sovereign records are cached directly.
@@ -767,21 +790,103 @@ func (q *Query) FindRecords(ctx context.Context, target a2al.NodeID, recType uin
 			return out, nil
 		}
 	}
-	recs, _, err := q.runIterQuery(ctx, target, true, recType, 1)
-	if err == nil {
-		for _, rec := range recs {
-			_ = q.n.LocalStorePut(target, rec)
+	// Wildcard queries (recType == 0) and traced diagnostics run directly
+	// without coalescing so per-hop trace and multi-type results stay exact.
+	if recType == 0 || q.trace != nil {
+		recs, _, err := q.runIterQuery(ctx, target, true, recType, 1)
+		if err == nil {
+			for _, rec := range recs {
+				_ = q.n.LocalStorePut(target, rec)
+			}
 		}
+		return recs, err
 	}
-	return recs, err
+	return q.findRecordsCoalesced(ctx, target, recType)
+}
+
+func (q *Query) findRecordsCoalesced(ctx context.Context, target a2al.NodeID, recType uint8) ([]protocol.SignedRecord, error) {
+	q.nodesQueried = 0
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	n := q.n
+	key := findRecordsKey{target: target, recType: recType}
+
+	n.findInflightMu.Lock()
+	if n.findInflight == nil {
+		n.findInflight = make(map[findRecordsKey]*findRecordsCall)
+	}
+	call := n.findInflight[key]
+	if call != nil {
+		call.waiters++
+		n.findInflightMu.Unlock()
+	} else {
+		baseCtx := n.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		sharedCtx, sharedCancel := context.WithTimeout(baseCtx, findInflightCeiling)
+		call = &findRecordsCall{
+			done:    make(chan struct{}),
+			cancel:  sharedCancel,
+			waiters: 1,
+		}
+		n.findInflight[key] = call
+		n.findInflightMu.Unlock()
+
+		go func() {
+			defer sharedCancel()
+			qRun := NewQuery(n)
+			recs, _, err := qRun.runIterQuery(sharedCtx, target, true, recType, 1)
+			// Persist into the local store BEFORE closing call.done so every
+			// woken waiter sees the record (and its pubkey) immediately via
+			// LocalStoreGet with strict happens-before ordering.
+			if err == nil {
+				for _, rec := range recs {
+					_ = n.LocalStorePut(target, rec)
+				}
+			}
+			call.recs = recs
+			call.nodesQueried = qRun.NodesContacted()
+			call.err = err
+
+			n.findInflightMu.Lock()
+			if n.findInflight[key] == call {
+				delete(n.findInflight, key)
+			}
+			n.findInflightMu.Unlock()
+			close(call.done)
+		}()
+	}
+
+	select {
+	case <-call.done:
+		q.nodesQueried = call.nodesQueried
+		if call.err != nil {
+			return nil, call.err
+		}
+		out := make([]protocol.SignedRecord, len(call.recs))
+		copy(out, call.recs)
+		return out, nil
+	case <-ctx.Done():
+		n.findInflightMu.Lock()
+		call.waiters--
+		if call.waiters == 0 {
+			if n.findInflight[key] == call {
+				delete(n.findInflight, key)
+			}
+			call.cancel()
+		}
+		n.findInflightMu.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 // AggregateRecords queries the network until the good+unknown candidate pools are
-// exhausted, then merges and deduplicates all discovered records (Phase 4
-// Topic/Mailbox).  Unlike FindRecords, there is no local-cache fast path: the
-// network query always runs so that newly-joined publishers are discovered.
-// Locally-cached records are seeded into the result set and merged with network
-// results.
+// exhausted, then merges and deduplicates all discovered records (Topic/Mailbox).
+// Unlike FindRecords, there is no local-cache fast path: the network query always
+// runs so that newly-joined publishers are discovered. Locally-cached records are
+// seeded into the result set and merged with network results.
 func (q *Query) AggregateRecords(ctx context.Context, target a2al.NodeID, recType uint8) ([]protocol.SignedRecord, error) {
 	if q.n == nil {
 		return nil, errors.New("dht: nil node")

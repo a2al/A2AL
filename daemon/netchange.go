@@ -420,10 +420,13 @@ func (d *Daemon) handleNetworkChangeCascade(ctx context.Context) {
 	//   EvictAll makes HasConn=false immediately so subsequent RPCs fall back
 	//   to UDP or trigger re-punch without waiting for a timeout to expose it.
 	//   Also clear failure-backoff records in the Mode A connPool (without
-	//   touching any cached connections) so previously unreachable peers can be
+	//   touching any cached connections) so unreachable peers can be
 	//   retried immediately on the new network.
 	d.h.DHTpunchPool().EvictAll()
 	d.connPool.ClearBackoffs()
+	if d.peerObs != nil {
+		d.peerObs.clearBackoffs()
+	}
 
 	// ② Bootstrap recovery in background — must not consume the cascade budget.
 	go func() {
@@ -439,7 +442,6 @@ func (d *Daemon) handleNetworkChangeCascade(ctx context.Context) {
 	d.triggerICESignalPing()
 
 	// ④ Observe and NAT probe concurrently — no dependency between them.
-	//   Saves ~10 s vs the previous serial order (10 s + 20 s → max 20 s).
 	var observed int
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -461,11 +463,13 @@ func (d *Daemon) handleNetworkChangeCascade(ctx context.Context) {
 	//   stale after a network change, and Signal hubs need time to reconnect.
 	//   forcePublishNodeOnce relaxes peer health throttles and gates on Signal
 	//   readiness so the published record includes live hub URLs. When it
-	//   succeeds, also push fresh records for active delegated agents and wake
-	//   any queued 1:1 chat deliveries.
-	if d.forcePublishNodeOnce(ctx) {
+	//   succeeds — or when node auto_publish is disabled (matching recoveryNotify) —
+	//   also push fresh records for active delegated agents, wake queued 1:1
+	//   chat deliveries, and pull from bound Offline Post custodians.
+	if d.forcePublishNodeOnce(ctx) || !d.cfg.AutoPublish {
 		d.republishRegisteredAgents(ctx)
 		d.wakeUnsentChats()
+		d.syncAllActiveCustodians()
 	}
 
 	// ⑥ Our endpoints moved, so pushes aimed at us during the outage went

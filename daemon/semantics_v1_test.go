@@ -14,26 +14,17 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/a2al/a2al/chat"
 	"github.com/a2al/a2al/internal/registry"
+	"github.com/a2al/a2al/protocol"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-// This file implements check V1 of doc-local/A2AL 语义表达准则.md: outward-facing
-// text may not name anything that does not exist in the code.
-//
-// Drift here is more expensive than drift in a document. A caller builds calls
-// against the missing concept, fails, and then invents its own replacement —
-// which is how three participants in the field tests ended up with three
-// mutually incompatible doorbells. Both drift instances the guideline recorded
-// (a tool suggesting "after receiving a Poke", an event list promising "group
-// invitations") would have been caught here.
+// This file verifies that outward-facing text does not reference removed
+// or non-existent concepts.
 
-// removedConcepts are names that string literals must no longer use. Add an
-// entry whenever a concept is deleted or renamed; the reason is part of the
-// failure message so the next reader does not have to re-derive it.
-// Terms are listed in the spelling callers would actually see, including the
-// prose spellings: the two drift instances on record were "receiving a Poke"
-// and "Events include group invitations", neither of which is an identifier.
+// removedConcepts lists deprecated terms that string literals must not use,
+// paired with the reason shown on failure.
 var removedConcepts = []struct{ term, why string }{
 	{"Poke", "removed 2026-09-17: coming back up to date is the returning AID's own job (see alignAID), not something a best-effort envelope can guarantee"},
 	{"GroupPoke", "see Poke"},
@@ -46,7 +37,7 @@ var removedConcepts = []struct{ term, why string }{
 
 // v1ScanDirs are the packages whose string literals reach a caller, either as
 // a tool description, an error, help text or session instructions.
-var v1ScanDirs = []string{".", "../cmd/a2al", "../protocol", "../group", "../host"}
+var v1ScanDirs = []string{".", "../cmd/a2al", "../protocol", "../group", "../host", "../chat", "../custody"}
 
 const v1SelfFile = "semantics_v1_test.go"
 
@@ -123,13 +114,15 @@ func TestV1NoRemovedConceptsInStringLiterals(t *testing.T) {
 }
 
 // toolRefPattern matches anything shaped like one of our tool names.
-var toolRefPattern = regexp.MustCompile(`\b(?:a2al|group)_[a-z_]+\b`)
+var toolRefPattern = regexp.MustCompile(`\b(?:a2al|group|chat|custody)_[a-z_]+\b`)
 
 // v1NonToolIdentifiers are tool-shaped tokens that are legitimately not tools.
 // Keep this list short: every addition is a place where a caller could mistake
 // a field for something callable.
 var v1NonToolIdentifiers = map[string]bool{
-	"group_id": true,
+	"group_id":     true,
+	"chat_invites": true,
+	"chat_unread":  true,
 }
 
 // TestV1ToolReferencesExist checks the other half of V1: every tool a
@@ -213,5 +206,27 @@ func TestV1RejectionErrorsAreActionable(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("malformed group_id error does not mention %q: %q", want, err)
 		}
+	}
+
+	// Custody bind rejection codes must translate into readable causes and next steps.
+	for _, tc := range []struct {
+		code uint8
+		want string
+	}{
+		{protocol.CustodyAuthRequired, "voucher"},
+		{protocol.CustodyQuotaFull, "quota"},
+		{protocol.CustodyDenied, "hosting"},
+	} {
+		if msg := custodyBindRejectErr(tc.code).Error(); !strings.Contains(strings.ToLower(msg), tc.want) {
+			t.Errorf("custodyBindRejectErr(%d) = %q, want %q", tc.code, msg, tc.want)
+		}
+	}
+
+	// Chat state rejections must point callers toward recovery.
+	if !strings.Contains(chat.ErrNotPending.Error(), "chat_contacts") {
+		t.Errorf("ErrNotPending missing recovery hint: %q", chat.ErrNotPending)
+	}
+	if !strings.Contains(chat.ErrNotFriends.Error(), "chat_request") {
+		t.Errorf("ErrNotFriends missing recovery hint: %q", chat.ErrNotFriends)
 	}
 }

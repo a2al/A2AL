@@ -47,3 +47,19 @@ func parseGlobal(argv []string) globalOpts {
 	}
 	return g
 }
+
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		if a == "-h" || a == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func subcmdWantHelp(args []string) bool {
+	return (len(args) > 0 && args[0] == "help") || hasHelpFlag(args)
+}

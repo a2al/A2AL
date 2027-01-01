@@ -16,6 +16,10 @@ import (
 )
 
 func cmdAgents(c *Client, g globalOpts, args []string) {
+	if subcmdWantHelp(args) {
+		agentsHelp()
+		return
+	}
 	if len(args) == 0 {
 		var out struct {
 			Agents []map[string]any `json:"agents"`
@@ -117,8 +121,33 @@ func cmdAgents(c *Client, g globalOpts, args []string) {
 	case "acl-del":
 		cmdAgentsACLDel(c, g, rest)
 	default:
-		fatalf("unknown agents subcommand: %s", sub)
+		fatalf("unknown agents subcommand: %s (try a2al agents --help)", sub)
 	}
+}
+
+func agentsHelp() {
+	fmt.Print(`a2al agents — manage local agent identities
+
+Usage:
+  a2al agents                                      List registered local agents
+  a2al agents new [--service-tcp <addr>] [--no-publish] [--save-master <file>]
+  a2al agents new-eth [--eth-key <hex>] [--service-tcp <addr>] [--no-publish]
+  a2al agents get <local-aid>                      Show agent config and publish status
+  a2al agents update <local-aid> [--service-tcp <addr>]
+  a2al agents del <local-aid>                      Remove local agent registration
+  a2al agents publish <local-aid>                  Announce AID endpoints (distinct from 'a2al publish <service>')
+  a2al agents heartbeat <local-aid>                Refresh liveness (diagnostics only)
+  a2al agents export <local-aid> [-o <file>] [--password <pw>]
+  a2al agents import <file> [--password <pw>]
+  a2al agents topic add|del <local-aid> <service>
+  a2al agents acl <local-aid>
+  a2al agents acl-default <local-aid> public|deny
+  a2al agents acl-allow <local-aid> (<visitor-aid> | --secret <password>)
+  a2al agents acl-deny <local-aid> <visitor-aid>
+  a2al agents acl-del <local-aid> allow|deny <id>
+
+Global flags: --api <url>  --token <tok>  --json  --quiet
+`)
 }
 
 func cmdAgentsACL(c *Client, g globalOpts, args []string) {
@@ -454,6 +483,10 @@ func cmdAgentsTopic(c *Client, g globalOpts, args []string) {
 }
 
 func cmdIdentity(c *Client, g globalOpts, args []string) {
+	if subcmdWantHelp(args) {
+		fmt.Println("usage: a2al identity new | new-eth")
+		return
+	}
 	if len(args) < 1 {
 		fatalf("usage: a2al identity new | new-eth")
 	}
@@ -476,6 +509,10 @@ func cmdIdentity(c *Client, g globalOpts, args []string) {
 }
 
 func cmdResolve(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al resolve <remote-aid>\n  Look up a remote AID's DHT endpoint records (directory lookup, not a live connectivity check).")
+		return
+	}
 	if len(args) != 1 {
 		fatalf("usage: a2al resolve <remote-aid>")
 	}
@@ -505,6 +542,10 @@ func cmdResolve(c *Client, g globalOpts, args []string) {
 }
 
 func cmdConnect(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al connect <remote-aid> [--local-aid <aid>] [--access-token <tok>]")
+		return
+	}
 	if len(args) < 1 {
 		fatalf("usage: a2al connect <remote-aid> [--local-aid …] [--access-token …]")
 	}
@@ -549,7 +590,25 @@ func cmdConnect(c *Client, g globalOpts, args []string) {
 //	a2al tunnel close <id>               — close a tunnel by ID
 //	a2al tunnel reset <id>               — force-close the QUIC connection; tunnel self-closes
 //	a2al tunnel status <id>              — show tunnel status
+const tunnelUsage = `Usage:
+  a2al tunnel
+  a2al tunnel open <remote-aid> [--local-aid <aid>] [--local-port N] [--idle-timeout N] [--access-token <tok>]
+  a2al tunnel close <id>
+  a2al tunnel reset <id>
+  a2al tunnel status <id>`
+
+// cmdTunnel manages persistent multiplexed encrypted tunnels.
+//
+//	a2al tunnel                          — list active tunnels
+//	a2al tunnel open <aid> [flags]       — open a persistent tunnel (--local-port N pins the local port)
+//	a2al tunnel close <id>               — close a tunnel by ID
+//	a2al tunnel reset <id>               — force-close the QUIC connection; tunnel self-closes
+//	a2al tunnel status <id>              — show tunnel status
 func cmdTunnel(c *Client, g globalOpts, args []string) {
+	if subcmdWantHelp(args) {
+		fmt.Println(tunnelUsage)
+		return
+	}
 	if len(args) == 0 {
 		listTunnels(c, g)
 		return
@@ -576,7 +635,7 @@ func cmdTunnel(c *Client, g globalOpts, args []string) {
 		}
 		tunnelStatus(c, g, args[1])
 	default:
-		fatalf("unknown tunnel subcommand: %s\n\nUsage:\n  a2al tunnel\n  a2al tunnel open <aid> [--local-aid …] [--local-port N] [--idle-timeout N]\n  a2al tunnel close <id>\n  a2al tunnel reset <id>\n  a2al tunnel status <id>", args[0])
+		fatalf("unknown tunnel subcommand: %s\n\n%s", args[0], tunnelUsage)
 	}
 }
 
@@ -723,6 +782,10 @@ func cmdNote(c *Client, g globalOpts, args []string) {
 		noteHelp()
 		os.Exit(1)
 	}
+	if subcmdWantHelp(args) {
+		noteHelp()
+		return
+	}
 	switch args[0] {
 	case "help", "-h", "--help":
 		noteHelp()
@@ -787,6 +850,10 @@ Global flags: --api <url>  --token <tok>  --json  --quiet
 }
 
 func cmdConfig(c *Client, g globalOpts, args []string) {
+	if subcmdWantHelp(args) {
+		fmt.Println("usage: a2al config get [key] | set <key> <value>")
+		return
+	}
 	if len(args) < 1 {
 		fatalf("usage: a2al config get [key] | set <key> <value>")
 	}
@@ -850,6 +917,10 @@ func parseInt(s string) (int, error) {
 }
 
 func cmdUpdate(c *Client, g globalOpts, args []string) {
+	if hasHelpFlag(args) {
+		fmt.Println("usage: a2al update [--check] [--confirm]")
+		return
+	}
 	checkOnly := false
 	confirm := false
 	for _, a := range args {
@@ -901,6 +972,10 @@ func adminUsage() string {
 }
 
 func cmdAdmin(c *Client, g globalOpts, args []string) {
+	if subcmdWantHelp(args) {
+		fmt.Println(adminUsage())
+		return
+	}
 	if len(args) == 0 {
 		cmdAdminShow(c, g)
 		return
@@ -1087,6 +1162,7 @@ func cmdHelp() {
 
 Usage:
   a2al [global flags] <command> [args...]
+  a2al <command> --help
 
 Global flags:
   --api <addr>    Daemon base URL (default http://127.0.0.1:2121, env A2AL_API)
@@ -1096,49 +1172,45 @@ Global flags:
 
 Commands (everyday use):
   status          Show daemon and registered agents
-  doctor          Local observations on this daemon (not a network verdict)
-  register        Register a new agent identity
-  publish         Publish a service to the Tangled Network
-  unpublish       Remove a service from the Tangled Network
-  search          Search for agents by service name
-  info            Fetch agent info and card from a remote AID
+  register        Register a new agent identity (--no-publish for stealth mode)
+  chat            One-to-one messages between AIDs (request/accept/send/read/…)
+  group           Collaboration rooms and file objects (create/invite/join/append/read/object/…)
+  note            Send / list / poll encrypted offline notes
+  custody         Optional offline delegation (host/voucher/bind/list/sync/card)
   get             HTTP GET to a remote agent (encrypted, NAT-traversing)
   post            HTTP POST to a remote agent (encrypted, NAT-traversing)
+  publish         Publish a searchable capability tag (distinct from 'agents publish')
+  unpublish       Remove a searchable capability tag
+  search          Search for agents by capability name
   inbound bind    Attach a local HTTP listen to an AID so others can fetch it
   wake            Bind a local command the daemon runs when this AID is notified
 
 Commands (advanced):
-  agents          Manage local agents
+  agents          Manage local agents, endpoint publishing, and ACLs
   identity        Generate raw identity material
   resolve         Look up a remote AID's current endpoints
+  info            Resolve a remote AID and try fetching its HTTP agent card
   connect         Open a one-shot encrypted tunnel to a remote agent
   tunnel          Manage persistent multiplexed encrypted tunnels
-  note            Send / poll encrypted offline messages
-  chat            One-to-one messages between AIDs
-  group           Collaboration rooms: create/invite/join/append/read/…
+  doctor          Local observations on this daemon (not a network verdict)
   config          Get or set daemon configuration
   admin           Enable remote admin and manage who may connect
   update          Check for or apply a2al updates
   help            Show this help
 
 Examples:
-  a2al status
+  a2al status --json
   a2al register
-  a2al register --ethereum --eth-key 0x...
-  a2al publish lang.translate --from http://localhost:9000 -y
-  a2al search lang.translate
-  a2al info <aid>
-  a2al get <aid> /.well-known/agent.json
+  a2al chat request --aid <you> --peer <them> --note "hi"
+  a2al chat send --aid <you> --peer <them> --text "hello"
+  a2al group create --aid <you> --title "work"
+  a2al group object put --aid <you> ./report.pdf
+  a2al get <aid> /health
   a2al post <aid> /tasks -d '{"text":"hello"}'
+  a2al search lang.translate
   a2al inbound bind --addr 127.0.0.1:18789
   a2al wake bind --cmd /usr/local/bin/codex --arg queue --aid <local-aid>
-  a2al wake bind --via acp --cmd agent --arg acp --aid <local-aid>
   a2al tunnel open <aid>
-  a2al tunnel
-  a2al tunnel close <id>
-  a2al group help
-  a2al admin on
-  a2al admin allow <visitor-aid>
-  a2al admin password <secret>
+  a2al custody --help
 `)
 }

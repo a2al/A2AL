@@ -45,8 +45,8 @@ const (
 	// punchHandshakeTimeout caps the punch-init → punch-ack exchange.
 	punchHandshakeTimeout = 8 * time.Second
 
-	// punchFireTimeout is the per-round window for QUIC dial/accept.
-	// Kept intentionally tight so two rounds fit well within the ICE timeout.
+	// punchFireTimeout is the per-round window for QUIC dial/accept, sized so
+	// two rounds fit within the ICE timeout.
 	punchFireTimeout = 2500 * time.Millisecond
 
 	// punchRetryDelay is the pause between rounds. Brief enough that the CGNAT
@@ -558,9 +558,9 @@ func (h *Host) punchLocalAddrs(ctx context.Context) (out []string, hasTrustedV4 
 	return out, hasTrustedV4, dynamicPort
 }
 
-// firstV4SrflxAddr returns the first IPv4 address string from addrs, or "".
-// Used to locate the v4 spray base when the remote's srflx list may contain
-// both v4 and v6 entries.
+// firstV4SrflxAddr returns the first IPv4 address string from addrs, or "",
+// locating the v4 spray base when the remote's srflx list contains both v4 and
+// v6 entries.
 func firstV4SrflxAddr(addrs []string) string {
 	for _, s := range addrs {
 		h, _, err := net.SplitHostPort(s)
@@ -685,12 +685,21 @@ type punchWin struct {
 	teardown func()
 }
 
+// punchDialOptions customises stray-connection handling for Mode B callers.
+// Mode A passes nil so orphaned punch connections continue to be closed cleanly.
+type punchDialOptions struct {
+	// onStray receives any established punchWin that could not be forwarded to
+	// outCh (e.g. phase2Ctx cancelled after first win, or buffered in winCh /
+	// punchCh when punchDial exits).
+	onStray func(punchWin)
+}
+
 // punchDial runs the DCUtR hole-punch protocol over sess's signaling WebSocket.
 //
-// Phase 1 – address exchange (punch-init/ack): establishes the remote's punch
+// Step 1 – address exchange (punch-init/ack): establishes the remote's punch
 // srflx list and measures RTT between the two sides.
 //
-// Phase 2 – fire rounds (up to punchMaxRounds): each round the caller sends
+// Step 2 – fire rounds (up to punchMaxRounds): each round the caller sends
 // punch-go and waits RTT/2; the callee fires immediately on receipt. Both sides
 // simultaneously listen for incoming QUIC (via h.qListen / punchExpect) and
 // dial to the peer's punch srflx using the host's main quicTr. The stable
@@ -710,6 +719,20 @@ func (h *Host) punchDial(
 	qcfg *quic.Config,
 	outCh chan<- punchWin,
 	onRound1Fired func(),
+) error {
+	return h.punchDialWithOptions(ctx, sess, controlling, localCert, expectRemote, qcfg, outCh, onRound1Fired, nil)
+}
+
+func (h *Host) punchDialWithOptions(
+	ctx context.Context,
+	sess *iceSession,
+	controlling bool,
+	localCert tls.Certificate,
+	expectRemote a2al.Address,
+	qcfg *quic.Config,
+	outCh chan<- punchWin,
+	onRound1Fired func(),
+	opts *punchDialOptions,
 ) error {
 	var firedOnce sync.Once
 	notifyRound1Fired := func() {
@@ -746,7 +769,7 @@ func (h *Host) punchDial(
 		return localAddrs, localNat, nil
 	}
 
-	// --- Phase 1: address exchange ---
+	// --- Address exchange ---
 	// Caller builds its offer right before sending punch-init; Callee waits for
 	// punch-init first and builds its offer right before replying punch-ack so
 	// Callee's sampled address does not age during Caller's punch-init transit.
@@ -782,7 +805,7 @@ func (h *Host) punchDial(
 			"remote_srflx", remoteSrflxes, "remote_nat", remoteNat)
 	}
 
-	// --- Phase 2: async ---
+	// --- Fire rounds (async) ---
 	clientTLS, tlsErr := quicClientTLSWithCert(localCert, expectRemote)
 	if tlsErr != nil {
 		notifyRound1Fired()
@@ -801,12 +824,12 @@ func (h *Host) punchDial(
 
 	// Register for incoming connections from expectRemote via h.qListen.
 	// Accept() routes matching connections here; unregister runs in the driver
-	// goroutine so the subscription stays valid for the full phase-2 lifetime
+	// goroutine so the subscription stays valid for the full fire-round lifetime
 	// without colliding with concurrent local sessions to the same peer.
 	punchCh := make(chan quic.Connection, 4)
 	unregisterPunch := h.registerPunchExpect(expectRemote, punchCh)
 
-	// Total budget for phase 2 caps both rounds plus the inter-round gap.
+	// Total budget for the fire stage caps both rounds plus the inter-round gap.
 	phase2Budget := punchRetryDelay + time.Duration(punchMaxRounds)*punchFireTimeout + time.Second
 	phase2Ctx, phase2Cancel := context.WithTimeout(ctx, phase2Budget)
 
@@ -821,7 +844,7 @@ func (h *Host) punchDial(
 	var sendersWG sync.WaitGroup
 
 	// Accept goroutine: continuously routes all incoming punch connections from
-	// punchCh (fed by host.Accept) into winCh for the full phase-2 lifetime.
+	// punchCh (fed by host.Accept) into winCh for the full fire-round lifetime.
 	// A loop is used so that connections from both directions (callee's fire and
 	// caller's fire) are all forwarded; the driver decides which ones to send to
 	// outCh. Exits when phase2Ctx is cancelled at end of driver goroutine.
@@ -839,23 +862,58 @@ func (h *Host) punchDial(
 		}
 	}()
 
-	// Phase-2 driver goroutine: runs fire rounds and forwards wins to outCh.
+	handleStray := func(stray punchWin) {
+		if opts != nil && opts.onStray != nil {
+			opts.onStray(stray)
+			return
+		}
+		if stray.qc != nil {
+			_ = stray.qc.CloseWithError(0, "punch: orphaned connection cleanup")
+		}
+		if stray.teardown != nil {
+			stray.teardown()
+		}
+	}
+
+	// Fire-round driver goroutine: runs fire rounds and forwards wins to outCh.
+	// Defer execution order (LIFO):
+	//  1. phase2Cancel()    — stop accept goroutine and cancel in-flight dials
+	//  2. unregisterPunch() — immediately stop capturing new inbound conns for
+	//                         this remote (no linger window that could hijack
+	//                         Mode A on nodeAddr; late reverse Mode B conns
+	//                         route via Host.Accept -> Stream 0 verification)
+	//  3. close(outCh)      — unblock caller immediately after first win
+	//  4. sendersWG.Wait() + drain winCh & punchCh into handleStray
+	//  5. notifyRound1Fired()
 	go func() {
 		defer notifyRound1Fired()
-		defer unregisterPunch()
 		defer func() {
+			// Runs AFTER phase2Cancel, unregisterPunch, and close(outCh) (LIFO).
+			// Wait for the accept goroutine and all dial goroutines to exit, then
+			// synchronously drain winCh and any connection buffered in punchCh
+			// before unregisterPunch ran so nothing leaks or gets dropped.
 			sendersWG.Wait()
 			for {
 				select {
 				case stray := <-winCh:
-					_ = stray.qc.CloseWithError(0, "punch: orphaned connection cleanup")
-					stray.teardown()
+					handleStray(stray)
+				default:
+					goto drainPunchCh
+				}
+			}
+		drainPunchCh:
+			for {
+				select {
+				case qc := <-punchCh:
+					ra, _ := qc.RemoteAddr().(*net.UDPAddr)
+					handleStray(punchWin{qc: qc, peer: ra, teardown: func() {}})
 				default:
 					return
 				}
 			}
 		}()
 		defer close(outCh)
+		defer unregisterPunch()
 		defer phase2Cancel()
 
 		for round := 0; round < punchMaxRounds; round++ {
@@ -936,10 +994,11 @@ func (h *Host) punchDial(
 				select {
 				case outCh <- w:
 				case <-phase2Ctx.Done():
+					handleStray(w)
 					return
 				}
 
-				// Forward every subsequent win until the phase-2 budget expires.
+				// Forward every subsequent win until the fire-round budget expires.
 				// Both directions fire simultaneously; additional connections may
 				// arrive from sprayed ports or the reverse-direction dial. Keeping
 				// all of them gives the upper layer (onConn) maximum fallback candidates
@@ -954,6 +1013,7 @@ func (h *Host) punchDial(
 						select {
 						case outCh <- w2:
 						case <-phase2Ctx.Done():
+							handleStray(w2)
 							return
 						}
 					case <-phase2Ctx.Done():

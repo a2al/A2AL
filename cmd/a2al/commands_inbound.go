@@ -35,6 +35,10 @@ func cmdInbound(c *Client, g globalOpts, args []string) {
 	if len(args) == 0 {
 		fatalf("%s", inboundBindUsage)
 	}
+	if subcmdWantHelp(args) {
+		fmt.Println(inboundBindUsage)
+		return
+	}
 	switch args[0] {
 	case "bind":
 		cmdInboundBind(c, g, args[1:])

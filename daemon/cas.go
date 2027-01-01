@@ -22,16 +22,28 @@ import (
 
 	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/chat"
+	"github.com/a2al/a2al/custody"
 	"github.com/a2al/a2al/group"
 )
 
 const (
-	cabinetChat      = "chat"
-	cabinetGroup     = "group"
-	casOrphanPartTTL = 48 * time.Hour
+	cabinetChat          = "chat"
+	cabinetGroup         = "group"
+	casOrphanPartTTL     = 48 * time.Hour
+	casPublicMaxBytes    = 256 << 10 // 256 KiB ceiling for explicit single-object public scope
+	casRelationsMaxBytes = 2 << 20   // 2 MiB ceiling for explicit single-object relations scope
 )
 
 const casGrantBytes = 32
+
+var (
+	errCASObjectNotFound    = errors.New("cas: object not found")
+	errCASObjectSizeChanged = errors.New("cas: object size changed")
+	errCASPublicTooLarge    = errors.New("cas: public object exceeds 256 KiB limit")
+	errCASRelationsTooLarge = errors.New("cas: relations object exceeds 2 MiB limit")
+	errCASMaxBytesExceeded  = errors.New("cas: object exceeds max_bytes")
+	errCASForbidden         = errors.New("cas: forbidden")
+)
 
 // casResource is which existing chat or group published this object.
 // Membership is not stored here; it is read from the roster / replica.
@@ -49,6 +61,8 @@ type casRec struct {
 	Author    string        `json:"author,omitempty"`
 	Served    []string      `json:"served,omitempty"`
 	Resources []casResource `json:"resources,omitempty"`
+	Public    bool          `json:"public,omitempty"`
+	Relations bool          `json:"relations,omitempty"`
 }
 
 type casIndex struct {
@@ -242,6 +256,113 @@ func (d *Daemon) objectInCabinetWith(local, remote a2al.Address, id [32]byte) bo
 	return false
 }
 
+// casObjectIsPublic reports whether local explicitly opted id into the
+// single-object public scope and the mapped object still honors the 256 KiB cap.
+func (d *Daemon) casObjectIsPublic(local a2al.Address, id [32]byte) bool {
+	rec, ok := d.casRec(local, id)
+	if !ok || !rec.Public || rec.Path == "" {
+		return false
+	}
+	return rec.Size >= 0 && rec.Size <= casPublicMaxBytes
+}
+
+// casObjectIsRelations reports whether local explicitly opted id into the
+// single-object relations scope and the mapped object still honors the 2 MiB cap.
+func (d *Daemon) casObjectIsRelations(local a2al.Address, id [32]byte) bool {
+	rec, ok := d.casRec(local, id)
+	if !ok || !rec.Relations || rec.Path == "" {
+		return false
+	}
+	return rec.Size >= 0 && rec.Size <= casRelationsMaxBytes
+}
+
+// hasRelation reports in O(1) whether remote currently has a live mutual chat
+// contact or shares at least one active group membership with local.
+func (d *Daemon) hasRelation(local, remote a2al.Address) bool {
+	if local == remote || local == (a2al.Address{}) || remote == (a2al.Address{}) {
+		return false
+	}
+	if d.chats != nil {
+		if st := d.chats.peek(local); st != nil {
+			if e, ok := st.Get(remote); ok && e.State == chat.StateMutual {
+				return true
+			}
+		}
+	}
+	return d.groups != nil && d.groups.SharesGroup(local, remote)
+}
+
+// setCASPublic toggles the explicit single-object public scope for a local AID's
+// CAS object. Enabling verifies the local file still exists, matches its mapped
+// size, and does not exceed casPublicMaxBytes (256 KiB). Disabling is idempotent.
+func (d *Daemon) setCASPublic(aid a2al.Address, id [32]byte, public bool) (int64, error) {
+	return d.setCASScope(aid, id, public, casPublicMaxBytes, errCASPublicTooLarge,
+		func(r *casRec) bool { return r.Public },
+		func(r *casRec, v bool) { r.Public = v },
+	)
+}
+
+// setCASRelations toggles the explicit single-object relations scope for a local
+// AID's CAS object. Enabling verifies the local file still exists, matches its
+// mapped size, and does not exceed casRelationsMaxBytes (2 MiB). Disabling is idempotent.
+func (d *Daemon) setCASRelations(aid a2al.Address, id [32]byte, relations bool) (int64, error) {
+	return d.setCASScope(aid, id, relations, casRelationsMaxBytes, errCASRelationsTooLarge,
+		func(r *casRec) bool { return r.Relations },
+		func(r *casRec, v bool) { r.Relations = v },
+	)
+}
+
+func (d *Daemon) setCASScope(
+	aid a2al.Address,
+	id [32]byte,
+	enable bool,
+	maxBytes int64,
+	tooLargeErr error,
+	get func(*casRec) bool,
+	set func(*casRec, bool),
+) (int64, error) {
+	d.casMapMu.Lock()
+	defer d.casMapMu.Unlock()
+	idx, err := d.loadCasIndex(aid)
+	if err != nil {
+		return 0, err
+	}
+	k := hex.EncodeToString(id[:])
+	rec, ok := idx.recs[k]
+	if !enable {
+		if ok && get(&rec) {
+			set(&rec, false)
+			idx.recs[k] = rec
+			if err := d.saveCasIndex(aid, idx); err != nil {
+				return 0, err
+			}
+		}
+		return rec.Size, nil
+	}
+	if !ok || rec.Path == "" {
+		return 0, errCASObjectNotFound
+	}
+	st, err := os.Stat(rec.Path)
+	if err != nil || st.IsDir() {
+		return 0, errCASObjectNotFound
+	}
+	sz := st.Size()
+	if sz != rec.Size {
+		return sz, errCASObjectSizeChanged
+	}
+	if sz > maxBytes {
+		return sz, tooLargeErr
+	}
+	if !get(&rec) {
+		set(&rec, true)
+		idx.recs[k] = rec
+		if err := d.saveCasIndex(aid, idx); err != nil {
+			return 0, err
+		}
+	}
+	return sz, nil
+}
+
 func (d *Daemon) cabinetAllows(local, remote a2al.Address, kind, id string) bool {
 	switch kind {
 	case cabinetChat:
@@ -323,6 +444,38 @@ func mergeJSONGrant(body []byte, grant string) []byte {
 		return body
 	}
 	return out
+}
+
+func parseObjectCASRef(body []byte) (custody.EncryptedCASRef, bool) {
+	if len(body) == 0 {
+		return custody.EncryptedCASRef{}, false
+	}
+	var wrap struct {
+		CASRef *custody.EncryptedCASRef `json:"cas_ref,omitempty"`
+	}
+	if json.Unmarshal(body, &wrap) != nil || wrap.CASRef == nil {
+		return custody.EncryptedCASRef{}, false
+	}
+	return *wrap.CASRef, true
+}
+
+func mergeJSONCASRef(body []byte, ref custody.EncryptedCASRef, maxBytes int) ([]byte, bool) {
+	ref.ObjectID = ""
+	if len(ref.Sources) > custody.MaxGroupBlobSources {
+		ref.Sources = ref.Sources[:custody.MaxGroupBlobSources]
+	}
+	m := map[string]any{}
+	if len(body) > 0 {
+		if json.Unmarshal(body, &m) != nil {
+			return body, false
+		}
+	}
+	m["cas_ref"] = ref
+	out, err := json.Marshal(m)
+	if err != nil || (maxBytes > 0 && len(out) > maxBytes) {
+		return body, false
+	}
+	return out, true
 }
 
 // registerLocalObject maps object_id → absPath for aid after hashing the file.
@@ -765,14 +918,32 @@ func writeCASFile(r io.Reader, dest string, id [32]byte) error {
 // If expectedLen >= 0 and fewer bytes arrive (short read / interrupted stream),
 // .part is kept for resume instead of being misclassified as a hash mismatch.
 func writeCASFull(r io.Reader, expectedLen int64, dest string, id [32]byte) error {
+	return writeCASFullLimited(r, expectedLen, dest, id, 0)
+}
+
+// writeCASFullLimited behaves like writeCASFull, and when maxBytes > 0 aborts
+// with errCASMaxBytesExceeded if expectedLen or the streamed body exceeds
+// maxBytes (removing any partial temp file created by this call).
+func writeCASFullLimited(r io.Reader, expectedLen int64, dest string, id [32]byte, maxBytes int64) error {
+	if maxBytes > 0 && expectedLen > maxBytes {
+		return errCASMaxBytesExceeded
+	}
 	tmp := dest + ".part"
 	f, err := os.Create(tmp)
 	if err != nil {
 		return err
 	}
+	src := r
+	if maxBytes > 0 {
+		src = io.LimitReader(r, maxBytes+1)
+	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), r)
+	n, err := io.Copy(io.MultiWriter(f, h), src)
 	cerr := f.Close()
+	if maxBytes > 0 && n > maxBytes {
+		_ = os.Remove(tmp)
+		return errCASMaxBytesExceeded
+	}
 	if err != nil {
 		return err
 	}

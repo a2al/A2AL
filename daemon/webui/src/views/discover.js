@@ -5,15 +5,20 @@ import {
   toggleAidExpand,
   setLoading,
   base64ToUtf8,
-  aliasOf,
-  setAliasOf,
-  ensureAlias,
-  nextUniqueDefaultAlias,
+  labelAid,
   isAccessDenied,
   isNoInbound,
   isInboundUnreachable,
   isLinkReachableConnectError,
 } from '../util.js';
+import {
+  resolveDisplayName,
+  displayNameOf,
+  editableLocalRemarkOf,
+  setLocalRemark,
+  seedOwnAgents,
+  seedPublicProfile,
+} from '../identity-names.js';
 import { loadFavs, addFav, removeFav, isFaved } from './favorites.js';
 import { QR_ICON_SVG, openQrModal } from '../qr.js';
 
@@ -55,6 +60,9 @@ function actionFailHTML(e, t, requesterAid, opts) {
   }
   if (isInboundUnreachable(e)) {
     return `<p style="color:var(--error);margin:0">${esc(t('connect.inbound_unreachable'))}</p><p class="muted" style="margin:.2rem 0 0;font-size:.83rem">${esc(t('connect.inbound_unreachable_hint'))}</p>`;
+  }
+  if (e.status === 402) {
+    return `<p style="color:var(--error);margin:0">${esc(t('connect.relay_quota_exceeded'))}</p><p class="muted" style="margin:.2rem 0 0;font-size:.83rem">${esc(t('connect.relay_quota_exceeded_hint'))}</p>`;
   }
   const is412 = e.status === 412;
   return `<p style="color:var(--error);margin:0">${esc(is412 ? t('connect.no_direct_path') : t('connect.peer_offline'))}</p><p class="muted" style="margin:.2rem 0 0;font-size:.83rem">${esc(is412 ? t('connect.relay_required_hint') : t('connect.unreachable_hint'))}</p>`;
@@ -154,6 +162,7 @@ export async function renderDiscover(mount, ctx) {
   try {
     const r = await api('/agents');
     agents = r.agents || [];
+    seedOwnAgents(agents);
   } catch (_) {}
   try {
     const st = await api('/status');
@@ -163,7 +172,7 @@ export async function renderDiscover(mount, ctx) {
   const agentOpts = agents.length === 0
     ? `<option value="">${esc(t('discover.myagent.empty'))}</option>`
     : `<option value="">${esc(t('discover.myagent.pick'))}</option>${agents.map((a) =>
-        `<option value="${esc(a.aid)}">${esc(shortAid(a.aid))}</option>`).join('')}`;
+        `<option value="${esc(a.aid)}">${esc(labelAid(a.aid))}</option>`).join('')}`;
 
   function buildMsgFormHTML() {
     if (agents.length === 0) {
@@ -172,7 +181,7 @@ export async function renderDiscover(mount, ctx) {
     return `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end">
       <div style="flex:0 0 auto">
         <label style="display:block;font-size:.77rem;color:var(--muted);margin-bottom:3px">${esc(t('discover.msg.from'))}</label>
-        <select data-msg-from>${agents.map((a) => `<option value="${esc(a.aid)}">${esc(shortAid(a.aid))}</option>`).join('')}</select>
+        <select data-msg-from>${agents.map((a) => `<option value="${esc(a.aid)}">${esc(labelAid(a.aid))}</option>`).join('')}</select>
       </div>
       <div style="flex:1;min-width:10rem">
         <label style="display:block;font-size:.77rem;color:var(--muted);margin-bottom:3px">${esc(t('discover.msg.body'))}</label>
@@ -238,9 +247,9 @@ export async function renderDiscover(mount, ctx) {
               <input type="text" id="dFavAid" placeholder="${esc(t('discover.fav.aid_ph'))}" class="mono" style="width:100%" />
             </div>
             <div class="field" style="margin-bottom:0">
-              <label style="${LBL}">${esc(t('discover.fav.alias_lbl'))} <span class="muted" style="font-size:.73rem">(${esc(t('common.optional'))})</span></label>
-              <input type="text" id="dFavAlias" maxlength="24" placeholder="${esc(t('agent.alias.placeholder'))}" style="width:100%" />
-              <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
+              <label style="${LBL}">${esc(t('agent.remark.label'))} <span class="muted" style="font-size:.73rem">(${esc(t('common.optional'))})</span></label>
+              <input type="text" id="dFavAlias" maxlength="48" placeholder="${esc(t('agent.remark.placeholder'))}" style="width:100%" />
+              <div class="hint">${esc(t('agent.remark.hint'))}</div>
             </div>
             <div class="field" style="margin-bottom:0">
               <label style="${LBL}">${esc(t('discover.fav.skill_lbl'))} <span class="muted" style="font-size:.73rem">(${esc(t('common.optional'))})</span></label>
@@ -657,17 +666,18 @@ export async function renderDiscover(mount, ctx) {
     }
 
     function renderTargetIdentity(aid, profile) {
+      const res = resolveDisplayName(aid);
       if (aliasEl) {
         const faved = isFaved(aid);
-        const alias = faved ? (aliasOf(aid) || ensureAlias(aid)) : '';
-        aliasEl.classList.toggle('hidden', !alias);
-        aliasEl.textContent = alias;
+        const showLabel = (res.hasRemark || faved) ? res.name : '';
+        aliasEl.classList.toggle('hidden', !showLabel);
+        aliasEl.textContent = showLabel;
       }
       if (aidEl) aidEl.textContent = aid;
       if (cpBtn) cpBtn.onclick = () => copyText(aid);
       if (qrBtn) qrBtn.onclick = () => openQrModal(ctx, {
         title: t('qr.title.peer'),
-        subtitle: (isFaved(aid) ? (aliasOf(aid) || '') : (profile?.name || '')),
+        subtitle: !res.isFallback ? res.name : (profile?.name || ''),
         kind: 'aid',
         value: aid,
       });
@@ -837,6 +847,7 @@ export async function renderDiscover(mount, ctx) {
         const records = profRes.status === 'fulfilled' ? (profRes.value.records || []) : [];
         const profRecord = Array.isArray(records) ? records.find((r) => r.profile) : null;
         lastProfile = profRecord ? profRecord.profile : null;
+        if (lastProfile) seedPublicProfile(currentAid, lastProfile);
         renderTargetIdentity(currentAid, lastProfile);
         renderCapabilities(lastServices, lastProfile);
         updateStar(currentAid);
@@ -1093,7 +1104,9 @@ export async function renderDiscover(mount, ctx) {
           pingOut.textContent = t('discover.ping.ok', { ms: Math.round(performance.now() - t0) });
           pingOut.style.color = 'var(--success)';
         } else {
-          pingOut.textContent = e.status === 412 ? t('connect.no_direct_path') : t('connect.peer_offline');
+          pingOut.textContent = e.status === 402 ? t('connect.relay_quota_exceeded')
+            : e.status === 412 ? t('connect.no_direct_path')
+            : t('connect.peer_offline');
           pingOut.style.color = 'var(--error)';
         }
       } finally {
@@ -1182,7 +1195,7 @@ export async function renderDiscover(mount, ctx) {
         setStatus(null, ttlValid, lastSeenStr);
         api(`/connect/${encodeURIComponent(currentAid)}`, { method: 'POST', body: '{}' })
           .then(() => { if (!queryStale(gen)) setStatus(true, ttlValid, lastSeenStr); })
-          .catch((e) => { if (!queryStale(gen)) setStatus(e.status === 412 || isLinkReachableConnectError(e), ttlValid, lastSeenStr); });
+          .catch((e) => { if (!queryStale(gen)) setStatus(e.status === 412 || e.status === 402 || isLinkReachableConnectError(e), ttlValid, lastSeenStr); });
         loadProfileAndServices(currentAid, gen);
       }
 
@@ -1287,12 +1300,6 @@ export async function renderDiscover(mount, ctx) {
     if (!open) dFavAid.focus();
   };
 
-  dFavAid.addEventListener('input', () => {
-    if (dFavAid.value.trim() && !dFavAlias.value.trim()) {
-      dFavAlias.value = nextUniqueDefaultAlias();
-    }
-  });
-
   dFavFetch.onclick = async () => {
     const aid = dFavAid.value.trim();
     if (!aid) { dFavAid.focus(); return; }
@@ -1302,11 +1309,13 @@ export async function renderDiscover(mount, ctx) {
         api(`/resolve/${encodeURIComponent(aid)}/records?type=2`),
         api(`/agents/${encodeURIComponent(aid)}`),
       ]);
-      let skill = '', protos = '';
+      let skill = '', protos = '', gotName = '';
       if (profRes.status === 'fulfilled') {
         const records = profRes.value.records || [];
         const prof = records.find((r) => r.profile)?.profile;
         if (prof) {
+          seedPublicProfile(aid, prof);
+          gotName = (prof.name || '').trim();
           skill = (prof.skills || [])[0] || '';
           protos = (prof.protocols || []).join(', ');
         }
@@ -1317,7 +1326,8 @@ export async function renderDiscover(mount, ctx) {
       }
       if (skill) dFavSkill.value = skill;
       if (protos) dFavProtos.value = protos;
-      if (!skill && !protos) toast(t('discover.fav.fetch_empty'), 'warn');
+      if (gotName && !dFavAlias.value.trim()) dFavAlias.placeholder = gotName;
+      if (!skill && !protos && !gotName) toast(t('discover.fav.fetch_empty'), 'warn');
     } catch (e) {
       toast(t('common.error', { msg: e.message }), 'err');
     } finally {
@@ -1328,7 +1338,7 @@ export async function renderDiscover(mount, ctx) {
   dFavAdd.onclick = () => {
     const aid = dFavAid.value.trim();
     if (!aid) { dFavAid.focus(); return; }
-    const alias = dFavAlias.value.trim() || nextUniqueDefaultAlias();
+    const alias = dFavAlias.value.trim();
     const skill = dFavSkill.value.trim();
     const protocols = dFavProtos.value.split(',').map((s) => s.trim()).filter(Boolean);
     const result = addFav(aid, alias, skill, protocols);
@@ -1355,7 +1365,7 @@ export async function renderDiscover(mount, ctx) {
     }
     list.sort((a, b) => {
       let av, bv;
-      if (favSortBy === 'alias') { av = (aliasOf(a.aid) || '').toLowerCase(); bv = (aliasOf(b.aid) || '').toLowerCase(); }
+      if (favSortBy === 'alias') { av = (displayNameOf(a.aid) || '').toLowerCase(); bv = (displayNameOf(b.aid) || '').toLowerCase(); }
       else if (favSortBy === 'skill') { av = (a.skill || '').toLowerCase(); bv = (b.skill || '').toLowerCase(); }
       else { av = a.addedAt || 0; bv = b.addedAt || 0; }
       if (av < bv) return favSortAsc ? -1 : 1;
@@ -1374,7 +1384,12 @@ export async function renderDiscover(mount, ctx) {
     const rowWrap = document.createElement('div');
     rowWrap.className = 'fav-row';
 
-    const favAlias = aliasOf(fav.aid) || ensureAlias(fav.aid);
+    const resolved = resolveDisplayName(fav.aid);
+    const favAlias = resolved.name;
+    const remarkVal = editableLocalRemarkOf(fav.aid);
+    const remarkHint = resolved.netName
+      ? t('agent.remark.hint_with_net', { net: resolved.netName })
+      : t('agent.remark.hint');
     const protos = (fav.protocols || []);
     const shownProtos = protos.slice(0, 2).map((p) =>
       `<span class="k-tag mono">${esc(truncate(p, 10))}</span>`).join('');
@@ -1388,7 +1403,7 @@ export async function renderDiscover(mount, ctx) {
       <div class="fav-row-main">
         <div class="fav-row-info">
           <strong class="fav-alias-val" style="font-size:.92rem">${esc(favAlias)}</strong>
-          <button type="button" class="btn btn-ghost btn-xs" data-alias-edit title="${esc(t('agent.alias.set'))}">&#9998;</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-alias-edit title="${esc(t('agent.remark.set'))}">&#9998;</button>
           ${aidExpandHTML(fav.aid)}
           <button type="button" class="btn btn-ghost btn-xs" data-cp title="${esc(t('common.copy'))}">\u29c9</button>
           <button type="button" class="btn btn-ghost btn-xs" data-qr title="${esc(t('common.qr'))}">${QR_ICON_SVG}</button>
@@ -1402,13 +1417,14 @@ export async function renderDiscover(mount, ctx) {
           <button type="button" class="btn btn-danger btn-sm" data-act="del">${esc(t('discover.fav.del'))}</button>
         </div>
       </div>
-      <div class="fav-alias-form field" style="display:none;margin:0;max-width:18rem">
-        <label>${esc(t('agent.alias.local_label'))}</label>
+      <div class="fav-alias-form field" style="display:none;margin:0;max-width:20rem">
+        <label>${esc(t('agent.remark.label'))}</label>
         <div style="display:flex;gap:6px;align-items:center">
-          <input type="text" class="fav-alias-input" maxlength="24" value="${esc(favAlias)}" style="max-width:14rem" />
+          <input type="text" class="fav-alias-input" maxlength="48" value="${esc(remarkVal)}" placeholder="${esc(resolved.netName || t('agent.remark.placeholder'))}" style="max-width:14rem" />
+          <button type="button" class="btn btn-primary btn-xs" data-alias-save>${esc(t('common.save'))}</button>
           <button type="button" class="btn btn-ghost btn-xs" data-alias-cancel>&#10005;</button>
         </div>
-        <div class="hint">${esc(t('agent.alias.local_hint'))}</div>
+        <div class="hint">${esc(remarkHint)}</div>
       </div>
       <div class="fav-panel" style="display:none;padding-top:8px;border-top:1px solid var(--border-soft)"></div>`;
 
@@ -1426,17 +1442,23 @@ export async function renderDiscover(mount, ctx) {
     rowWrap.querySelector('[data-alias-edit]').onclick = () => {
       const open = aliasForm.style.display !== 'none';
       aliasForm.style.display = open ? 'none' : '';
-      if (!open) aliasInput.focus();
+      if (!open) {
+        aliasInput.value = editableLocalRemarkOf(fav.aid);
+        aliasInput.focus();
+      }
     };
-    rowWrap.querySelector('[data-alias-cancel]').onclick = () => { aliasForm.style.display = 'none'; };
+    const closeAliasForm = () => { aliasForm.style.display = 'none'; };
     const saveAlias = () => {
-      const v = aliasInput.value.trim() || favAlias;
-      setAliasOf(fav.aid, v);
-      aliasVal.textContent = v; aliasInput.value = v;
+      const v = aliasInput.value.trim();
+      setLocalRemark(fav.aid, v);
+      const next = resolveDisplayName(fav.aid);
+      aliasVal.textContent = next.name;
+      aliasInput.value = editableLocalRemarkOf(fav.aid);
       aliasForm.style.display = 'none';
     };
-    aliasInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') saveAlias(); if (e.key === 'Escape') aliasForm.style.display = 'none'; });
-    aliasInput.addEventListener('blur', saveAlias);
+    rowWrap.querySelector('[data-alias-save]').onclick = saveAlias;
+    rowWrap.querySelector('[data-alias-cancel]').onclick = closeAliasForm;
+    aliasInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveAlias(); } if (e.key === 'Escape') closeAliasForm(); });
 
     const panel = rowWrap.querySelector('.fav-panel');
     const actBtns = rowWrap.querySelectorAll('[data-act]');
@@ -1543,7 +1565,7 @@ export async function renderDiscover(mount, ctx) {
   function setupFavDel(fav, panel, deactivateFn) {
     panel.innerHTML = `
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <span style="font-size:.86rem">${esc(t('discover.fav.del_confirm'))} <strong>${esc(aliasOf(fav.aid) || ensureAlias(fav.aid))}</strong>？</span>
+        <span style="font-size:.86rem">${esc(t('discover.fav.del_confirm'))} <strong>${esc(displayNameOf(fav.aid))}</strong>？</span>
         <button type="button" class="btn btn-danger btn-xs" data-del-ok>${esc(t('discover.fav.del_ok'))}</button>
         <button type="button" class="btn btn-secondary btn-xs" data-del-cancel>${esc(t('common.cancel'))}</button>
       </div>`;
@@ -1560,16 +1582,18 @@ export async function renderDiscover(mount, ctx) {
   /* ── Service search (AID-first, Alias visible, lazy on-demand inline Details) ── */
   function searchResultIdentityHtml(aid) {
     const faved = isFaved(aid);
-    const alias = faved ? (aliasOf(aid) || ensureAlias(aid)) : '';
+    const res = resolveDisplayName(aid);
+    const showName = (faved || !res.isFallback) ? res.name : '';
+    const showFavTag = faved || res.hasRemark;
     return `
       <div class="result-ident" data-identity>
-        ${alias ? `
+        ${showName ? `
           <div class="result-alias-row">
-            <span class="result-alias">${esc(alias)}</span>
-            <span class="k-tag">${esc(t('discover.result.fav_alias'))}</span>
+            <span class="result-alias">${esc(showName)}</span>
+            ${showFavTag ? `<span class="k-tag">${esc(t('discover.result.fav_alias'))}</span>` : ''}
           </div>
         ` : ''}
-        <div class="result-aid-row${alias ? ' has-alias' : ''}">
+        <div class="result-aid-row${showName ? ' has-alias' : ''}">
           <code class="mono result-aid-code">${esc(aid)}</code>
           <button type="button" class="btn btn-secondary btn-xs" data-cp style="flex-shrink:0">⧉ ${esc(t('common.copy'))}</button>
           <button type="button" class="btn btn-ghost btn-xs" data-qr title="${esc(t('common.qr'))}" style="flex-shrink:0">${QR_ICON_SVG}</button>
@@ -1583,12 +1607,15 @@ export async function renderDiscover(mount, ctx) {
     const cp = row.querySelector('[data-cp]');
     if (cp) cp.onclick = () => copyText(aid);
     const qr = row.querySelector('[data-qr]');
-    if (qr) qr.onclick = () => openQrModal(ctx, {
-      title: t('qr.title.peer'),
-      subtitle: isFaved(aid) ? (aliasOf(aid) || '') : '',
-      kind: 'aid',
-      value: aid,
-    });
+    if (qr) qr.onclick = () => {
+      const res = resolveDisplayName(aid);
+      openQrModal(ctx, {
+        title: t('qr.title.peer'),
+        subtitle: !res.isFallback ? res.name : '',
+        kind: 'aid',
+        value: aid,
+      });
+    };
   }
 
   function collapseInlineDetail() {

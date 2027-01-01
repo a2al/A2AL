@@ -3,23 +3,23 @@
 
 package dht
 
-// punch_exchange.go — post-punch routing-info exchange (§6.1).
+// punch_exchange.go — post-punch routing-info exchange.
 //
 // Implements three post-punch exchanges in priority order:
 //
-//  1. 路由拓扑 (mandatory): FIND_NODE(self.nid) exchange — both sides learn
-//     about directly-verified peers they didn't know about before.
+//  1. Routing topology (mandatory): FIND_NODE(self.nid) exchange — both sides
+//     learn about directly-verified peers they did not know before.
 //
-//  2. Observed_addr (§6.1 "顺带", zero-cost): PingIdentity carries the
+//  2. Observed address (zero-cost): PingIdentity carries the
 //     peer's observation of our external IP:port (distributed STUN).
 //     Because both sides call exchangeAfterPunch concurrently, each side
 //     responds to the other's PING with an observed_addr — zero extra RTTs.
 //
-//  3. STORE 补发 (§6.1 "按需"): trigger replication for repSets that have
-//     room (< nRep confirmed members). processReplTask will find the newly-
-//     routable node via the routing table and send STORE if it qualifies.
+//  3. STORE replication (on-demand): trigger replication for repSets that have
+//     room (< nRep confirmed members). processReplTask finds the newly-
+//     routable node via the routing table and sends STORE if it qualifies.
 //
-// Anti-poisoning guarantees (§6.2):
+// Anti-poisoning guarantees:
 //   - The peer applies tabNearestVerified before responding, so it only
 //     returns nodes it directly contacted (one-hop, no second-hand data).
 //   - We absorb via absorbNodeInfo (VerifiedAt = 0), so they enter the
@@ -29,7 +29,7 @@ package dht
 //
 // Side effect: a successful FindNode RPC also calls recordSuccess on the
 // peer, upgrading it from "punched" to "verified direct contact", and
-// tabAdd with VerifiedAt set clears the isPunched flag (Phase 3 fix).
+// tabAdd with VerifiedAt set clears the isPunched flag.
 
 import (
 	"context"
@@ -55,7 +55,7 @@ func (n *Node) exchangeAfterPunch(nodeID a2al.NodeID, peerAddr net.Addr) {
 	ctx, cancel := context.WithTimeout(n.ctx, exchangeTimeout)
 	defer cancel()
 
-	// ── Step 1: 路由拓扑 (mandatory) ─────────────────────────────────────
+	// ── Step 1: Routing topology (mandatory) ─────────────────────────────
 	nodes, err := n.findNodeForID(ctx, nodeID, peerAddr, n.nid)
 	if err != nil {
 		n.log.Debug("punch exchange: FindNode failed", "peer", nodeID, "err", err)
@@ -80,7 +80,7 @@ func (n *Node) exchangeAfterPunch(nodeID a2al.NodeID, peerAddr net.Addr) {
 	}
 	n.log.Debug("punch exchange: route absorbed", "peer", nodeID, "count", absorbed)
 
-	// ── Step 2: observed_addr 顺带 (§6.1, zero-cost STUN side-effect) ────
+	// ── Step 2: observed_addr (zero-cost STUN side-effect) ───────────────
 	// PingIdentity sends PING → PONG carries the peer's observed_addr of us.
 	// Concurrently, the peer's own exchangeAfterPunch also Pings us; our PONG
 	// will carry our observation of the peer's external address.
@@ -91,7 +91,7 @@ func (n *Node) exchangeAfterPunch(nodeID a2al.NodeID, peerAddr net.Addr) {
 			"observed_len", len(pi.ObservedWire))
 	}
 
-	// ── Step 3: STORE 补发 (§6.1 "按需") ─────────────────────────────────
+	// ── Step 3: STORE replication (on-demand) ────────────────────────────
 	// Trigger replication for repSets that have room (< nRep members).
 	// processReplTask will find the newly-routable node in the routing table
 	// and send STORE if it qualifies by XOR distance.
@@ -102,23 +102,28 @@ func (n *Node) exchangeAfterPunch(nodeID a2al.NodeID, peerAddr net.Addr) {
 // triggerStoreAfterPunch enqueues a replication task for every locally-owned
 // record (repSet) that has room in at least one replication track.
 //
-// §8.2 dual-set: the direct track and the punched (XOR-near) track each target
-// nRep replicas independently.  A repSet with 4 direct + 4 punched members
-// (total = nRep) has nRep-4 = 4 open slots in each track — it clearly needs
-// more replicas.  Using the total count (nRep - len(rs.nodes)) would compute 0
-// for such a repSet and skip it entirely, preventing evicted-then-recovered
-// nodes (e.g. a public peer that was temporarily offline) from rejoining.
+// Dual-set replication: the direct track and the punched (XOR-near) track each
+// target nRep replicas independently, so both tracks are checked separately
+// rather than against total len(rs.nodes). This allows evicted-then-recovered
+// peers to rejoin when either track has open slots.
 //
 // After a successful punch the punched node is in the routing table (marked
 // direct or punched depending on isDirect).  processReplTask, run
 // asynchronously by the replication maintainer, will discover it via
 // tabNearestHealthy/tabNearest and send STORE if it qualifies.
 func (n *Node) triggerStoreAfterPunch() {
+	now := time.Now()
 	n.repMu.Lock()
 	defer n.repMu.Unlock()
 	for rk, rs := range n.repSets {
 		rs.mu.Lock()
 		hasRec := len(rs.rec.Address) > 0
+		if hasRec && !recordTTLLive(rs.rec, now) {
+			rs.mu.Unlock()
+			delete(n.repSets, rk)
+			delete(n.renewInFlight, rk)
+			continue
+		}
 		var directCount, punchedCount int
 		for _, e := range rs.nodes {
 			if e.isPunched {

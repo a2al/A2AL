@@ -23,8 +23,11 @@ type Client struct {
 }
 
 func newClient(base, token string, pretty bool) *Client {
+	base = strings.TrimSpace(base)
 	if base == "" {
 		base = "http://127.0.0.1:2121"
+	} else if !strings.Contains(base, "://") {
+		base = "http://" + base
 	}
 	base = strings.TrimRight(base, "/")
 	return &Client{
@@ -64,7 +67,7 @@ func (c *Client) DoRequest(method, path string, body any, out any) (status int, 
 	}
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
-		return 0, "", err
+		return 0, "", fmt.Errorf("cannot reach a2ald at %s: %w (hint: start a2ald --no-open-browser or pass --api http://host:port)", c.Base, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -97,7 +100,7 @@ func (c *Client) PostStream(path string, body io.Reader, out any) error {
 	streamer := &http.Client{Transport: c.HTTP.Transport}
 	resp, err := streamer.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("cannot reach a2ald at %s: %w (hint: start a2ald --no-open-browser or pass --api http://host:port)", c.Base, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
@@ -119,10 +122,35 @@ type httpStatusError struct {
 
 func (e *httpStatusError) Error() string {
 	msg := extractAPIError(e.body)
+	base := fmt.Sprintf("http %d", e.code)
 	if msg != "" {
-		return fmt.Sprintf("http %d: %s", e.code, msg)
+		base = fmt.Sprintf("http %d: %s", e.code, msg)
 	}
-	return fmt.Sprintf("http %d", e.code)
+	if hint := cliErrorHint(e.code, msg); hint != "" {
+		return base + "\nhint: " + hint
+	}
+	return base
+}
+
+func cliErrorHint(code int, msg string) string {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	switch {
+	case code == http.StatusUnauthorized:
+		return "daemon requires an API token — pass --token <tok> or set A2AL_TOKEN"
+	case code == http.StatusPaymentRequired && low == "relay_quota_exceeded":
+		return "configured TURN relay quota is exhausted (direct paths are unaffected) — do not tight-loop; switch relay or use a note / Offline Delegation"
+	case code == http.StatusPreconditionFailed && low == "relay_required":
+		return "direct paths failed while relay was disabled — retry without disable_relay/direct_only or use a note / Offline Delegation"
+	case code == http.StatusServiceUnavailable && low == "no inbound":
+		return "peer is reachable on A2AL, but has no HTTP service_tcp bound — chat, notes, and rooms still work"
+	case code == http.StatusBadGateway && low == "inbound unreachable":
+		return "peer is reachable and bound an inbound target, but its local HTTP backend refused or timed out"
+	case code == http.StatusForbidden && (low == "forbidden" || low == "access denied"):
+		return "rejected by peer ACL or not an active chat/room member — do not retry blindly"
+	case strings.Contains(low, "host header not allowed"):
+		return "reach the daemon as http://127.0.0.1:2121 through a local forwarder"
+	}
+	return ""
 }
 
 func extractAPIError(body string) string {

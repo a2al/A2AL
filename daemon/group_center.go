@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"sort"
 	"time"
 
@@ -295,11 +296,13 @@ func (d *Daemon) centerTokenAvailable(aid a2al.Address, now time.Time) bool {
 func (d *Daemon) centerPushTo(ctx context.Context, aid a2al.Address, gid [32]byte, peer a2al.Address, s *group.Store) {
 	pushCtx, cancel := context.WithTimeout(ctx, alignGroupTimeout)
 	defer cancel()
-	_, err := d.alignWithPeer(pushCtx, aid, gid, peer, s)
+	_, err := d.alignWithPeerOpts(pushCtx, aid, gid, peer, s, groupSyncOpts{background: true, anchored: true})
 	d.clearPeerInflight(aid, peer, gid)
 	if err != nil {
 		d.notePeerFail(aid, peer, gid)
-		d.logAlignPeerFail("group center: push failed", peer, gid, err)
+		if !errors.Is(err, errGroupPeerInBackoff) {
+			d.logAlignPeerFail("group center: push failed", peer, gid, err)
+		}
 		return
 	}
 	d.notePeerSync(aid, peer, gid)

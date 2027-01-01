@@ -46,9 +46,10 @@ type UDPMux struct {
 	wg       sync.WaitGroup
 
 	// QUIC virtual conn deadlines (never forwarded to *UDPConn — shared fd).
-	qMu      sync.Mutex
-	qReadDL  time.Time
-	qWriteDL time.Time
+	qMu       sync.Mutex
+	qReadDL   time.Time
+	qWriteDL  time.Time
+	qReadWake chan struct{} // buffered(1): wakes blocked muxQUICConn.ReadFrom on SetReadDeadline
 
 	// UDP echo probe state (magic 0x00 0xEC).
 	// Daemon echoes each probe packet verbatim and reports aggregate stats every 10 s.
@@ -76,10 +77,11 @@ type pkt struct {
 // conn may be a *net.UDPConn or a *dualPacketConn (Windows dual-stack).
 func NewUDPMux(conn net.PacketConn) *UDPMux {
 	return &UDPMux{
-		conn:     conn,
-		dhtIn:    make(chan pkt, muxChanDepth),
-		qIn:      make(chan pkt, muxChanDepth),
-		readDone: make(chan struct{}),
+		conn:      conn,
+		dhtIn:     make(chan pkt, muxChanDepth),
+		qIn:       make(chan pkt, muxChanDepth),
+		readDone:  make(chan struct{}),
+		qReadWake: make(chan struct{}, 1),
 	}
 }
 
@@ -254,6 +256,9 @@ func (c *muxQUICConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 				timer.Stop()
 				n := copy(p, pk.data)
 				return n, pk.addr, nil
+			case <-c.m.qReadWake:
+				timer.Stop()
+				continue
 			case <-timer.C:
 				return 0, nil, os.ErrDeadlineExceeded
 			}
@@ -265,6 +270,8 @@ func (c *muxQUICConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 		case pk := <-c.m.qIn:
 			n := copy(p, pk.data)
 			return n, pk.addr, nil
+		case <-c.m.qReadWake:
+			continue
 		}
 	}
 }
@@ -307,6 +314,12 @@ func (c *muxQUICConn) SetReadDeadline(t time.Time) error {
 	c.m.qMu.Lock()
 	c.m.qReadDL = t
 	c.m.qMu.Unlock()
+	if c.m.qReadWake != nil {
+		select {
+		case c.m.qReadWake <- struct{}{}:
+		default:
+		}
+	}
 	return nil
 }
 

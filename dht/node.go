@@ -31,7 +31,7 @@ import (
 // (default), all DHT behaviour is identical to the current direct-UDP-only
 // mode — no code paths change.
 //
-// The interface is intentionally narrow: DHT never sees QUIC connections,
+// The interface is narrow: DHT never sees QUIC connections,
 // streams, or ICE candidates. It only asks "can I send this byte slice to
 // that NodeID?" and "please start punching that NodeID in the background".
 //
@@ -63,8 +63,10 @@ type PunchTransport interface {
 	// SendTo attempts to deliver msg to nodeID via an existing punched QUIC
 	// connection. ok=false means no active punched connection is available
 	// for this peer; the caller must fall back to the UDP transport.
+	// When ok=true, connGen identifies the specific connection instance used so
+	// a later timeout on an old connection never penalises a newer replacement.
 	// Called on the hot RPC path — must not block.
-	SendTo(ctx context.Context, nodeID a2al.NodeID, msg []byte) (ok bool, err error)
+	SendTo(ctx context.Context, nodeID a2al.NodeID, msg []byte) (ok bool, connGen uint64, err error)
 
 	// Punch enqueues an asynchronous ICE hole-punch attempt for nodeID.
 	// er supplies the signal URL and NAT classification from the peer's
@@ -77,20 +79,20 @@ type PunchTransport interface {
 	// the pool already has a healthy connection.
 	HasConn(nodeID a2al.NodeID) bool
 
-	// InvalidateConn closes and evicts the Mode B QUIC connection for nodeID.
-	// Called by sendAndWait when a QUIC-routed RPC times out, indicating the
-	// connection is no longer viable. The next outboundPlan call will see
-	// HasConn=false and fall back to UDP or deferICE naturally.
-	// No-op when no connection exists for nodeID.
-	InvalidateConn(nodeID a2al.NodeID)
+	// InvalidateConn records a soft timeout against the Mode B QUIC connection
+	// identified by (nodeID, connGen). Called by waitRPCAttempt when a
+	// QUIC-routed RPC times out. When connGen is 0 or no longer matches the
+	// active connection for nodeID, this is a no-op so late timeouts from a
+	// superseded connection never strike its replacement.
+	InvalidateConn(nodeID a2al.NodeID, connGen uint64)
 }
 
-// Punch priority levels for PunchTransport.Punch (§11 trigger table).
+// Punch priority levels for PunchTransport.Punch.
 const (
-	// PunchPriorityHigh is used by the replication maintainer (过程二) when
+	// PunchPriorityHigh is used by the replication maintainer when
 	// a ReplicationSet member goes Bad — this directly affects record availability.
 	PunchPriorityHigh = 2
-	// PunchPriorityLow is used by the health probe (过程三) when persistent
+	// PunchPriorityLow is used by the health probe when persistent
 	// UDP failures indicate the peer is behind a restrictive NAT.
 	PunchPriorityLow = 1
 	// PunchPriorityLowest is used by the query engine when it encounters an
@@ -98,7 +100,7 @@ const (
 	PunchPriorityLowest = 0
 )
 
-// Config holds runtime dependencies for a DHT node (spec Step 7).
+// Config holds runtime dependencies for a DHT node.
 type Config struct {
 	Transport transport.Transport
 	Keystore  crypto.KeyStore
@@ -108,7 +110,7 @@ type Config struct {
 	// May be nil.
 	OnObservedAddr func(reporter a2al.NodeID, wire []byte)
 	// RecordAuth is an optional authority policy called by Store.Put after
-	// signature/expiry verification passes (Phase 4: includes DHT key).
+	// signature/expiry verification passes (includes DHT key).
 	// If nil, no authority check is performed (useful in tests).
 	RecordAuth RecordAuthFunc
 	// MaxStoreKeys limits the number of distinct DHT keys in the local store.
@@ -118,7 +120,7 @@ type Config struct {
 	// If nil, slog.Default() is used.
 	Logger *slog.Logger
 	// SeenPeersPath is the file path for persisting the seenPeers sliding-window
-	// table across restarts (spec §7.3). Empty disables persistence (default in
+	// table across restarts. Empty disables persistence (default in
 	// tests). The file is written with mode 0600.
 	SeenPeersPath string
 	// PunchTransport is an optional ICE hole-punch integration.
@@ -208,8 +210,7 @@ type peerHealthEntry struct {
 	// flight for this peer. While true the peer is excluded from all query
 	// tracks (Good/Unknown/Bad) to avoid sending DHT messages to an address
 	// that is not yet reachable. Cleared when the punch attempt completes
-	// (success or failure). Populated by Phase 2 (punch scheduler); zero
-	// value (false) preserves existing behaviour until then.
+	// (success or failure).
 	isPunching bool
 
 	v4 familyHealth // IPv4 address family health
@@ -313,7 +314,7 @@ type Node struct {
 
 	repMu         sync.RWMutex
 	repSets       map[repKey]*repSet  // (storeKey, publisher) → replication tracking
-	replCh        chan replTask       // 过程一 → 过程二: replication work items
+	replCh        chan replTask       // async replication work items
 	renewInFlight map[repKey]struct{} // keys with a renewBackground goroutine running
 
 	// passiveRouting suppresses proactive FindNode queries when true.
@@ -344,14 +345,19 @@ type Node struct {
 	// receivePoolHandler consumes receive-pool hints returned to this node in a
 	// STORE_RESP after its own outbound StoreAt (the hitchhike).
 	receivePoolHandler func(visitor a2al.Address, fromPeer a2al.NodeID, pool []protocol.ReceivePoolHint)
-	// localRecvKeys are the DHT keys of AIDs hosted by this node, used to detect
-	// an inbound receive-pool STORE that happens to land on the recipient's home.
+	// localRecvKeys are the DHT keys of AIDs hosted by this node, identifying
+	// an inbound receive-pool STORE that lands on the recipient's home node.
 	localRecvKeys map[string]struct{}
 
 	// recoveryNotify receives a token when recordSuccess detects the first
 	// successful RPC after a suspectOffline period (long disconnect → reconnect).
 	// Capacity 1; the sender is non-blocking so it never blocks the RPC hot path.
 	recoveryNotify chan struct{}
+
+	// onEndpointObserved is an optional passive observer invoked whenever a
+	// verified signed 0x01 EndpointRecord is accepted into the local store
+	// (inbound STORE or LocalStorePut). Never reads or writes peerHealth.
+	onEndpointObserved atomic.Pointer[func(addr a2al.Address, seq uint64)]
 
 	// epPrefetchNegMu guards epPrefetchNeg.
 	epPrefetchNegMu sync.RWMutex
@@ -369,6 +375,10 @@ type Node struct {
 	// written to the local store by any code path (see clearEpPrefetchNeg).
 	epPrefetchNeg map[string]epPrefetchNegEntry // nodeIDKey(id) → entry
 
+	// findInflightMu guards findInflight, which coalesces concurrent in-flight
+	// Query.FindRecords network lookups for the same (target, recType).
+	findInflightMu sync.Mutex
+	findInflight   map[findRecordsKey]*findRecordsCall
 }
 
 type waitEntry struct {
@@ -382,7 +392,7 @@ type probeEchoEntry struct {
 	count     int
 }
 
-// NewNode builds a node; keystore must list exactly one address (Phase 1).
+// NewNode builds a node; keystore must list exactly one address.
 func NewNode(cfg Config) (*Node, error) {
 	if cfg.Transport == nil || cfg.Keystore == nil {
 		return nil, errors.New("dht: transport and keystore required")
@@ -419,6 +429,7 @@ func NewNode(cfg Config) (*Node, error) {
 		replCh:            make(chan replTask, replChBuf),
 		renewInFlight:     make(map[repKey]struct{}),
 		epPrefetchNeg:     make(map[string]epPrefetchNegEntry),
+		findInflight:      make(map[findRecordsKey]*findRecordsCall),
 		deliverPlanLogged: make(map[string]string),
 		onObservedAddr:    cfg.OnObservedAddr,
 		auth:              cfg.RecordAuth,
@@ -657,7 +668,7 @@ func (n *Node) familyContactOK(id a2al.NodeID, v6 bool) bool {
 
 // rememberLiveRank infers Live-slot rank from a stored endpoint declaration.
 // This trusts the peer's self-reported NatType; it is not proof of RPC success.
-// Stronger Verified evidence comes from outbound recordSuccess paths (Phase 2).
+// Stronger Verified evidence comes from outbound recordSuccess paths.
 func (n *Node) rememberLiveRank(id a2al.NodeID) addrRank {
 	recs := n.LocalStoreGet(id, protocol.RecTypeEndpoint)
 	for _, sr := range recs {
@@ -681,7 +692,7 @@ func (n *Node) remember(from net.Addr, ch inboundChannel, dec *protocol.DecodedM
 		n.peers[nodeIDKey(id)] = pa
 	}
 	// Mode B QUIC inject uses ICE RemoteAddr; do not treat it as a portable
-	// stable anchor (M6). HasConn is authoritative for outbound on that path.
+	// stable anchor. HasConn is authoritative for outbound on that path.
 	if ch != inboundChannelQUIC {
 		if udp, ok := from.(*net.UDPAddr); ok {
 			rank := liveRank
@@ -738,7 +749,7 @@ func (n *Node) tabAdd(ni protocol.NodeInfo, meta routing.EntryMeta, directFrom n
 		}
 	}
 
-	// P0: only record verified (direct) contact in seenPeers statistics.
+	// Only record verified (direct) contact in seenPeers statistics.
 	if !meta.VerifiedAt.IsZero() {
 		n.recordPeerSeen(nid)
 	}
@@ -818,7 +829,7 @@ func (n *Node) tabAdd(ni protocol.NodeInfo, meta routing.EntryMeta, directFrom n
 	//   1. Oldest unverified hearsay entry (VerifiedAt == 0) — no ping needed.
 	//   2. Oldest PeerHealthBad entry (inspected off-lock to preserve lock order:
 	//      never acquire healthMu while holding tabMu).
-	//   3. Oldest punched entry (Phase 3 second-class zone) — no ping needed.
+	//   3. Oldest punched entry (punched zone) — no ping needed.
 	//   4. Oldest verified direct entry (LRU) — evict only if PING fails.
 	if unvOldest, hasUnv := n.table.OldestUnverifiedInBucket(nid); hasUnv {
 		var unvID a2al.NodeID
@@ -1227,11 +1238,10 @@ func (n *Node) recordFailure(id a2al.NodeID, addr net.Addr) {
 	fh.nextRetryAt = time.Now().Add(probeInitDelay << shift)
 	turnedBad := combined >= badHealthThreshold
 	// Set skip-cold when the peer has a Signal URL and UDP has proven persistently
-	// unreliable (combined failures reach Bad threshold).  Previously this only
-	// fired for ReachNAT peers; extending to any peer with a signal URL lets
-	// ReachPublic nodes (anchor present but anchor unreachable) also upgrade to
-	// ICE on the next renewal cycle.  Gating on turnedBad avoids triggering ICE
-	// for single transient timeouts.
+	// unreliable (combined failures reach Bad threshold). Applies to any peer with
+	// a signal URL (including ReachPublic nodes whose anchor is unreachable) so
+	// they can upgrade to ICE on the next renewal cycle. Gating on turnedBad
+	// avoids triggering ICE for single transient timeouts.
 	if hasSignal && turnedBad {
 		fh.skipColdUDP = true
 		fh.skipColdAt = time.Now()
@@ -1239,9 +1249,8 @@ func (n *Node) recordFailure(id a2al.NodeID, addr net.Addr) {
 	n.healthMu.Unlock()
 
 	if turnedBad {
-		// Revoke the fresh-live preference the same way the original code did:
-		// once the combined failure count crosses the threshold, stop preferring
-		// the observed path over the advertised anchor.
+		// Revoke the fresh-live preference once the combined failure count crosses
+		// the threshold so the advertised anchor is preferred over the observed path.
 		n.peerMu.Lock()
 		if pa := n.peers[key]; pa != nil {
 			if udp, ok := addr.(*net.UDPAddr); ok && udp != nil {
@@ -1410,9 +1419,9 @@ func (n *Node) RecoveryNotify() <-chan struct{} {
 }
 
 // RelaxHealthThrottle caps the nextRetryAt of all known peers to at most
-// now+cap. Peers whose backoff expires sooner, or who have no backoff, are
-// unaffected. failCount is intentionally preserved so the exponential-backoff
-// schedule is not fully discarded, only shortened.
+// now+dur. Peers whose backoff expires sooner, or who have no backoff, are
+// unaffected. failCount is preserved so the exponential-backoff schedule is
+// shortened rather than discarded.
 //
 // Call this after a confirmed network recovery to let probe and replication
 // loops reach throttled peers within cap, rather than waiting out potentially
@@ -1504,8 +1513,7 @@ func familyHealthState(fh *familyHealth) PeerHealthState {
 
 // PeerHealthOf returns the aggregate health state across both address families.
 //
-// Aggregation rules (designed to preserve exact backward-compatibility for
-// single-family v4-only nodes during the migration period):
+// Aggregation rules:
 //   - Any active family Good  → PeerHealthGood
 //   - All active families Bad → PeerHealthBad
 //   - No active family at all → PeerHealthUnknown
@@ -1557,8 +1565,8 @@ func (n *Node) PeerHealthOf(id a2al.NodeID) PeerHealthState {
 }
 
 // IsPunching reports whether an ICE hole-punch attempt is currently in flight
-// for the given peer. Used by the query engine's addCand to exclude punching
-// nodes from all track slots (§12 of strategy doc).
+// for the given peer. The query engine's addCand excludes punching nodes from
+// all track slots.
 func (n *Node) IsPunching(id a2al.NodeID) bool {
 	n.healthMu.RLock()
 	e := n.health[nodeIDKey(id)]
@@ -1921,7 +1929,7 @@ func (n *Node) BindPeerAnchor(id a2al.NodeID, addr net.Addr) {
 	n.storeAddrToID(addr, id, rankVerified)
 }
 
-// SetSelfExtIP records our own public IPv4 (from STUN/HTTP probe). Used to detect
+// SetSelfExtIP records our own public IPv4 (from STUN/HTTP probe) for detecting
 // NAT hairpin peers: nodes behind the same NAT share the same public IP and
 // typically cannot reach each other via that IP (router hairpinning not supported).
 func (n *Node) SetSelfExtIP(ip net.IP) {
@@ -2056,7 +2064,7 @@ func (n *Node) reply(from net.Addr, ch inboundChannel, req *protocol.DecodedMess
 func (n *Node) replyVia(from net.Addr, ch inboundChannel, req *protocol.DecodedMessage, raw []byte) error {
 	if ch == inboundChannelQUIC && n.punch != nil {
 		peerID := a2al.NodeIDFromAddress(req.SenderAddr)
-		if sent, err := n.punch.SendTo(n.ctx, peerID, raw); sent {
+		if sent, _, err := n.punch.SendTo(n.ctx, peerID, raw); sent {
 			return err
 		}
 		// Mode B connection gone between receive and reply: fall back to UDP source.
@@ -2146,9 +2154,9 @@ func (n *Node) onFindValue(from net.Addr, ch inboundChannel, dec *protocol.Decod
 	}
 	n.reply(from, ch, dec, protocol.MsgFindValueResp, resp)
 
-	// Register oneShot subscription only when this node confirmed it holds records
-	// (proven valid neighbor principle: §4.2). Nodes that returned nothing are
-	// not in the hot STORE path and would produce dead pushes.
+	// Register oneShot subscription only when this node confirmed it holds records.
+	// Nodes that returned nothing are not in the hot STORE path and would produce
+	// dead pushes.
 	if body.OneShotSubscribe && hasRecords {
 		if udpAddr, ok := from.(*net.UDPAddr); ok && udpAddr != nil {
 			n.store.AddOneShotSub(tid, *udpAddr)
@@ -2165,7 +2173,7 @@ func (n *Node) onStore(from net.Addr, ch inboundChannel, dec *protocol.DecodedMe
 	}
 	// Pre-check: for sovereign records, record whether the slot is already
 	// occupied before the Put so we can avoid arming soft expiry on existing
-	// legitimate replica members (cross-contamination guard, Direction B).
+	// legitimate replica members (cross-contamination guard).
 	var sovereignSlotOccupied bool
 	if protocol.RecordCategory(body.Record.RecType) == protocol.CategorySovereign {
 		ck := key
@@ -2202,7 +2210,15 @@ func (n *Node) onStore(from net.Addr, ch inboundChannel, dec *protocol.DecodedMe
 	// Deliver DHT_PUSH to all one-shot subscribers for this key.
 	// Only fires on genuinely new records (not already-had / rejected).
 	if err == nil {
+		if body.Record.RecType == protocol.RecTypeEndpoint {
+			ck := key
+			if ck == (a2al.NodeID{}) {
+				ck = recordKeyForSigned(body.Record)
+			}
+			n.clearEpPrefetchNeg(ck)
+		}
 		n.dispatchDHTPush(key, body.Record)
+		n.notifyEndpointObserved(body.Record)
 	}
 
 	// Coincidence ingest: a receive-pool record whose key is an AID hosted here.
@@ -2220,7 +2236,7 @@ func (n *Node) onStore(from net.Addr, ch inboundChannel, dec *protocol.DecodedMe
 		}
 	}
 
-	// Path-cache registration for sovereign records (Direction B).
+	// Path-cache registration for sovereign records.
 	// Distinguish publisher's direct StoreAt from a querier's path-cache StoreAt.
 	// For self-publishing nodes: senderID == publisherID.
 	// For hosted agents: daemon NodeID ≠ agent AID, so the sender's IP is matched
@@ -2289,7 +2305,7 @@ func (n *Node) senderIPIsPublisher(from net.Addr, rec protocol.SignedRecord) boo
 }
 
 // recordEndpointAddr returns the first dialable UDP address from an endpoint
-// record's quic:// list, or nil.  Used to reach hosted-agent publishers whose
+// record's quic:// list, or nil, for reaching hosted-agent publishers whose
 // AID NodeID is not in the routing table.
 func recordEndpointAddr(rec protocol.SignedRecord) net.Addr {
 	if rec.RecType != protocol.RecTypeEndpoint {
@@ -2643,6 +2659,27 @@ const (
 	rpcMaxAttempts    = 3
 )
 
+// rpcMinWaitForInvalidate is the minimum elapsed wait on a Mode B QUIC RPC
+// attempt before a DeadlineExceeded triggers punch.InvalidateConn.
+// Every production RPC timeout is >= queryPeerTimeout (2 s), so 1500 ms leaves
+// a 500 ms margin for genuine peer timeouts while preventing an expiring outer
+// budget (e.g. a 5 s prefetch deadline cutting a 50 ms-old attempt) from
+// blaming a healthy Mode B connection. Package var so fast unit tests can lower it.
+var rpcMinWaitForInvalidate = 1500 * time.Millisecond
+
+// udpHedgeOffsets are same-TxID UDP retransmit intervals used ONLY during
+// attempt == 0 on plain UDP paths (!meta.viaQUIC && meta.dialAddr != nil).
+// Healthy low-RTT links (<550 ms) pay zero extra packets; first-packet drops,
+// short bursts, and severe packet loss recover within a single 2 s query
+// timeout without invalidating late replies from slow links. Subsequent
+// attempts (attempt >= 1) do not hedge, keeping a 15 s dead-seed BootstrapAddrs
+// capped at 6 packets total (4 on attempt 0 + 1 on attempt 1 + 1 on attempt 2).
+var udpHedgeOffsets = [...]time.Duration{
+	550 * time.Millisecond,
+	1050 * time.Millisecond,
+	1550 * time.Millisecond,
+}
+
 // maxResponsePayload is the maximum CBOR body size for response messages sent via reply().
 // wireOuter overhead: Header≈30 B + SenderPubkey(32+2)=34 B + Signature(64+2)=66 B +
 // bstr frame(3) + map/key framing(5) ≈ 138 B total.
@@ -2678,43 +2715,9 @@ func (n *Node) sendAndWait(ctx context.Context, knownID a2al.NodeID, to net.Addr
 		}
 		n.statsTx.Add(1)
 
-		aCtx, aCancel := context.WithTimeout(ctx, rpcAttemptTimeout)
-		select {
-		case dec := <-ch:
-			aCancel()
-			n.statsRPC.Add(1)
-			return dec, lastMeta, nil
-		case <-aCtx.Done():
-			n.unregisterWait(hdr.TxID)
-			aCancel()
-			if n.ctx.Err() != nil {
-				return nil, lastMeta, n.ctx.Err()
-			}
-			// QUIC RPC timed out (no response within window): evict the connection
-			// regardless of whether the caller's ctx has also expired.  The next
-			// outboundPlan call will see HasConn=false and fall back to UDP or
-			// trigger re-punch.  Without this, a short outer deadline (e.g.
-			// queryPeerTimeout=2s < rpcAttemptTimeout=5s) causes ctx.Err() to
-			// fire first, skipping the eviction and leaving a stale conn in the
-			// pool that HasConn keeps selecting on every subsequent cycle.
-			if lastMeta.viaQUIC && n.punch != nil {
-				evictID := knownID
-				if evictID == (a2al.NodeID{}) {
-					evictID, _ = n.lookupPeerID(to)
-				}
-				if evictID != (a2al.NodeID{}) {
-					n.punch.InvalidateConn(evictID)
-				}
-			}
-			if ctx.Err() != nil {
-				return nil, lastMeta, ctx.Err()
-			}
-			n.log.Debug("dht rpc timeout, retrying", "to", to, "msg_type", hdr.MsgType, "attempt", attempt+1)
-			// per-attempt timeout; retry
-		case <-n.ctx.Done():
-			n.unregisterWait(hdr.TxID)
-			aCancel()
-			return nil, lastMeta, n.ctx.Err()
+		dec, retry, waitErr := n.waitRPCAttempt(ctx, attempt, knownID, to, hdr, raw, lastMeta, ch)
+		if !retry {
+			return dec, lastMeta, waitErr
 		}
 	}
 	n.log.Warn("dht rpc failed after retries",
@@ -2726,6 +2729,105 @@ func (n *Node) sendAndWait(ctx context.Context, knownID a2al.NodeID, to net.Addr
 		"plan_reason", lastMeta.reason,
 	)
 	return nil, lastMeta, context.DeadlineExceeded
+}
+
+func (n *Node) waitRPCAttempt(
+	ctx context.Context,
+	attempt int,
+	knownID a2al.NodeID,
+	to net.Addr,
+	hdr protocol.Header,
+	raw []byte,
+	meta deliverMeta,
+	ch <-chan *protocol.DecodedMessage,
+) (dec *protocol.DecodedMessage, retry bool, err error) {
+	aCtx, aCancel := context.WithTimeout(ctx, rpcAttemptTimeout)
+	defer aCancel()
+
+	var hedgeTimer *time.Timer
+	var hedgeCh <-chan time.Time
+	hedgeIdx := 0
+	attemptStart := time.Now()
+	if attempt == 0 && !meta.viaQUIC && meta.dialAddr != nil && len(udpHedgeOffsets) > 0 {
+		hedgeTimer = time.NewTimer(udpHedgeOffsets[0])
+		hedgeCh = hedgeTimer.C
+		defer hedgeTimer.Stop()
+	}
+
+	for {
+		select {
+		case dec = <-ch:
+			n.statsRPC.Add(1)
+			return dec, false, nil
+		case <-hedgeCh:
+			// If a reply landed concurrently with the hedge timer firing,
+			// return the reply without sending an unnecessary copy.
+			select {
+			case dec = <-ch:
+				n.statsRPC.Add(1)
+				return dec, false, nil
+			default:
+			}
+			if ctx.Err() != nil || aCtx.Err() != nil || n.ctx.Err() != nil {
+				hedgeCh = nil
+				continue
+			}
+			if sendErr := n.tr.Send(meta.dialAddr, raw); sendErr == nil {
+				n.statsTx.Add(1)
+			} else {
+				n.log.Debug("dht rpc udp hedge send error",
+					"to", meta.dialAddr,
+					"msg_type", hdr.MsgType,
+					"hedge", hedgeIdx+1,
+					"err", sendErr,
+				)
+			}
+			hedgeIdx++
+			if hedgeIdx < len(udpHedgeOffsets) {
+				delay := udpHedgeOffsets[hedgeIdx] - time.Since(attemptStart)
+				if delay < 0 {
+					delay = 0
+				}
+				hedgeTimer.Reset(delay)
+			} else {
+				hedgeCh = nil
+			}
+		case <-aCtx.Done():
+			n.unregisterWait(hdr.TxID)
+			if n.ctx.Err() != nil {
+				return nil, false, n.ctx.Err()
+			}
+			// QUIC RPC timed out (no response within window): evict the connection
+			// regardless of whether the caller's ctx has also expired, EXCEPT when
+			// the caller explicitly canceled (context.Canceled, matching SendTo) or
+			// this attempt waited less than rpcMinWaitForInvalidate (an expiring outer
+			// deadline chopping a freshly-launched attempt is local budget pressure,
+			// not peer silence). Genuine per-RPC timeouts (>= queryPeerTimeout = 2 s)
+			// still evict stale connections so outboundPlan falls back to UDP/re-punch.
+			if meta.viaQUIC && n.punch != nil &&
+				!errors.Is(aCtx.Err(), context.Canceled) &&
+				time.Since(attemptStart) >= rpcMinWaitForInvalidate {
+				evictID := meta.quicPeerID
+				if evictID == (a2al.NodeID{}) {
+					evictID = knownID
+				}
+				if evictID == (a2al.NodeID{}) {
+					evictID, _ = n.lookupPeerID(to)
+				}
+				if evictID != (a2al.NodeID{}) {
+					n.punch.InvalidateConn(evictID, meta.quicGen)
+				}
+			}
+			if ctx.Err() != nil {
+				return nil, false, ctx.Err()
+			}
+			n.log.Debug("dht rpc timeout, retrying", "to", to, "msg_type", hdr.MsgType, "attempt", attempt+1)
+			return nil, true, nil
+		case <-n.ctx.Done():
+			n.unregisterWait(hdr.TxID)
+			return nil, false, n.ctx.Err()
+		}
+	}
 }
 
 // recordRPCFailure attributes a non-QUIC RPC failure to knownID when provided,
@@ -2793,7 +2895,9 @@ func (n *Node) pingIdentityForID(ctx context.Context, knownID a2al.NodeID, peer 
 	t0 := time.Now()
 	dec, meta, err := n.sendAndWait(ctx, knownID, peer, hdr, body, protocol.MsgPong)
 	if err != nil {
-		n.recordRPCFailure(knownID, peer, meta)
+		if !errors.Is(err, context.Canceled) {
+			n.recordRPCFailure(knownID, peer, meta)
+		}
 		return nil, err
 	}
 	pong, ok := dec.Body.(*protocol.BodyPong)
@@ -2890,7 +2994,9 @@ func (n *Node) findNodeForID(ctx context.Context, knownID a2al.NodeID, peer net.
 	t0 := time.Now()
 	dec, meta, err := n.sendAndWait(ctx, knownID, peer, hdr, body, protocol.MsgFindNodeResp)
 	if err != nil {
-		n.recordRPCFailure(knownID, peer, meta)
+		if !errors.Is(err, context.Canceled) {
+			n.recordRPCFailure(knownID, peer, meta)
+		}
 		return nil, err
 	}
 	peerNID := a2al.NodeIDFromAddress(dec.SenderAddr)
@@ -3166,8 +3272,35 @@ func (n *Node) LocalStorePut(storeKey a2al.NodeID, rec protocol.SignedRecord) er
 	}
 	if rec.RecType == protocol.RecTypeEndpoint {
 		n.clearEpPrefetchNeg(storeKey)
+		n.notifyEndpointObserved(rec)
 	}
 	return nil
+}
+
+// SetOnEndpointObserved registers a passive observer invoked whenever a
+// verified signed 0x01 EndpointRecord is stored locally. Pass nil to clear.
+func (n *Node) SetOnEndpointObserved(fn func(addr a2al.Address, seq uint64)) {
+	if n == nil {
+		return
+	}
+	if fn == nil {
+		n.onEndpointObserved.Store(nil)
+		return
+	}
+	n.onEndpointObserved.Store(&fn)
+}
+
+func (n *Node) notifyEndpointObserved(rec protocol.SignedRecord) {
+	if n == nil || rec.RecType != protocol.RecTypeEndpoint || len(rec.Address) != len(a2al.Address{}) {
+		return
+	}
+	fnPtr := n.onEndpointObserved.Load()
+	if fnPtr == nil || *fnPtr == nil {
+		return
+	}
+	var addr a2al.Address
+	copy(addr[:], rec.Address)
+	(*fnPtr)(addr, rec.Seq)
 }
 
 // Close stops the node, closes the transport, and waits for the receive loop to exit.

@@ -14,6 +14,7 @@ import (
 	"github.com/a2al/a2al"
 	"github.com/a2al/a2al/dht"
 	"github.com/a2al/a2al/group"
+	"github.com/a2al/a2al/host"
 	"github.com/a2al/a2al/internal/logedge"
 )
 
@@ -108,6 +109,91 @@ func (d *Daemon) kickAlignAID(aid a2al.Address) {
 		}
 	}
 	d.alignMu.Unlock()
+}
+
+// wakeAlignGroupsForPeer immediately pulls due=now for every tracked group
+// containing remote (and clears remote's local 60s skip cooldown) when a
+// strictly newer signed 0x01 seq+1 is observed for remote. Keeps dormant 30m
+// cold rooms responsive within one alignTick when a member comes back online.
+func (d *Daemon) wakeAlignGroupsForPeer(remote a2al.Address) {
+	if d == nil || remote == (a2al.Address{}) {
+		return
+	}
+	var indexed []alignGroupKey
+	if d.groups != nil {
+		indexed = d.groups.LoadedSharedGroupsForPeer(remote)
+	}
+	now := time.Now()
+	d.alignMu.Lock()
+	defer d.alignMu.Unlock()
+	if len(d.alignGroups) == 0 {
+		return
+	}
+	for _, k := range indexed {
+		if st := d.alignGroups[k]; st != nil {
+			st.due = now
+			st.backoff = alignProbeStart
+		}
+		if ps := d.alignPeers[alignPeerKey{k.aid, remote, k.gid}]; ps != nil {
+			ps.lastFail = time.Time{}
+		}
+	}
+	for pk, ps := range d.alignPeers {
+		if pk.peer == remote {
+			ps.lastFail = time.Time{}
+			if st := d.alignGroups[alignGroupKey{pk.local, pk.gid}]; st != nil {
+				st.due = now
+				st.backoff = alignProbeStart
+			}
+		}
+	}
+}
+
+// settleGroupLive is the pathLive settler for Group sync: when a Mode A
+// connection between (local, remote) becomes live (outbound or borrowable
+// bidirectional inbound), opportunistically align any shared group replicas
+// over that existing live connection.
+//
+// Strictly live-only: never calls acquire, never calls resolveEndpoint, never
+// dials, and never alters decentralized target-selection order. Protected by
+// peerRecentlySynced (alignPeerCooldown) and markPeerInflight to prevent
+// live-edge storms or duplicate concurrent streams.
+func (d *Daemon) settleGroupLive(ctx context.Context, local, remote a2al.Address) {
+	if d.groups == nil || local == remote || local == (a2al.Address{}) || remote == (a2al.Address{}) {
+		return
+	}
+	if d.isLocalAID(remote) {
+		return
+	}
+	if conn, _ := d.liveGroupConn(local, remote); conn == nil {
+		return
+	}
+	gids := d.groups.SharedGroupIDs(local, remote)
+	if len(gids) == 0 {
+		return
+	}
+	for _, gid := range gids {
+		if ctx.Err() != nil {
+			return
+		}
+		if d.peerRecentlySynced(local, remote, gid) {
+			continue
+		}
+		s, err := d.groups.Open(local, gid)
+		if err != nil || s.EntryCount() == 0 {
+			continue
+		}
+		if !d.markPeerInflight(local, remote, gid) {
+			continue
+		}
+		conn, isInbound := d.liveGroupConn(local, remote)
+		if conn == nil {
+			d.clearPeerInflight(local, remote, gid)
+			return
+		}
+		_, _, _ = d.syncGroupOnLiveConn(ctx, gid, local, remote, s, conn, isInbound)
+		d.clearPeerInflight(local, remote, gid)
+	}
 }
 
 // kickAlignAuthored marks a self-write that must be pushed this round.
@@ -353,6 +439,12 @@ func (d *Daemon) alignRound(ctx context.Context, aid a2al.Address, gid [32]byte)
 	members := ms.All()
 	others := alignMemberList(members, aid)
 	chain := centerChain(gid, members)
+	localHave := uint64(s.EntryCount())
+	needAnchored := 1
+	if len(others)+1 > alignSmallRoomMax {
+		needAnchored = alignLargeWant
+	}
+	nr := d.disableRelayDefault()
 
 	d.alignMu.Lock()
 	st := d.groupStateLocked(aid, gid)
@@ -363,13 +455,37 @@ func (d *Daemon) alignRound(ctx context.Context, aid a2al.Address, gid [32]byte)
 	if len(others)+1 > alignSmallRoomMax {
 		st.rotate++
 	}
-	order := alignCandidateOrder(others, chain, rotate, st.lastSyncPeer, d.coolingPeersLocked(aid, gid, others))
+	lastSyncPeer := st.lastSyncPeer
+	cooling := d.coolingPeersLocked(aid, gid, others)
 	d.alignMu.Unlock()
+
+	// Augment cooling off alignMu with daemon-wide passive absence facts
+	// (connPool backoff / ErrNoEndpoint / ErrNoAgent) so large rooms immediately
+	// try healthy backup centers first without ever dropping absent peers or
+	// biasing candidate order by hot connections.
+	cooling = d.augmentCoolingPeers(aid, others, nr, cooling)
+	order := alignCandidateOrder(others, chain, rotate, lastSyncPeer, cooling)
 
 	targets := pickAlignTargets(order)
 	if len(targets) == 0 {
 		d.finishRound(aid, gid, authored, true, false, 0)
 		return
+	}
+
+	// Derive coldAge from the local replica's latest entry timestamp when not
+	// authored this round. Dormant historical rooms (>= peerObsColdRoomAge)
+	// skip the 90s rapid solo burst after restart or netchange.
+	var coldAge time.Duration
+	if !authored {
+		if ts := s.LastEntryTS(); ts > 0 {
+			obsNow := time.Now()
+			if d.peerObs != nil {
+				obsNow = d.peerObs.now()
+			}
+			if age := obsNow.Sub(time.UnixMilli(ts)); age >= peerObsColdRoomAge {
+				coldAge = age
+			}
+		}
 	}
 
 	queue := append([]a2al.Address(nil), targets...)
@@ -381,6 +497,8 @@ func (d *Daemon) alignRound(ctx context.Context, aid a2al.Address, gid [32]byte)
 	okAll := true
 	deferred := false
 	received := 0
+	succeededPeers := 0
+	transientFails := 0
 	extra := 0
 	gctx, cancel := context.WithTimeout(ctx, alignGroupTimeout)
 	defer cancel()
@@ -400,13 +518,25 @@ func (d *Daemon) alignRound(ctx context.Context, aid a2al.Address, gid [32]byte)
 			deferred = true
 			continue
 		}
-		n, serr := d.alignWithPeer(gctx, aid, gid, peer, s)
+		anchoredBefore := d.coveredPeerCount(aid, gid, others, localHave) >= needAnchored
+		opts := groupSyncOpts{
+			background: true,
+			anchored:   anchoredBefore,
+			authored:   authored,
+			coldAge:    coldAge,
+		}
+		n, serr := d.alignWithPeerOpts(gctx, aid, gid, peer, s, opts)
 		d.clearPeerInflight(aid, peer, gid)
 		received += n
 		if serr != nil {
 			okAll = false
-			d.notePeerFail(aid, peer, gid)
-			d.logAlignPeerFail("group align: peer failed", peer, gid, serr)
+			if !errors.Is(serr, errGroupPeerInBackoff) {
+				d.notePeerFail(aid, peer, gid)
+				d.logAlignPeerFail("group align: peer failed", peer, gid, serr)
+				if !d.isAbsentPeerFailure(aid, peer, nr, serr) {
+					transientFails++
+				}
+			}
 			if cand, next, ok := nextQueuedCandidate(order, extra, queued); ok {
 				extra = next
 				queued[cand] = struct{}{}
@@ -414,6 +544,7 @@ func (d *Daemon) alignRound(ctx context.Context, aid a2al.Address, gid [32]byte)
 			}
 			continue
 		}
+		succeededPeers++
 		d.notePeerSync(aid, peer, gid)
 		if n > 0 {
 			d.log.Info("group align: caught up",
@@ -423,10 +554,110 @@ func (d *Daemon) alignRound(ctx context.Context, aid a2al.Address, gid [32]byte)
 		}
 	}
 
-	d.finishRound(aid, gid, authored, okAll, deferred, received)
+	// Decouple room cadence from absent members when enough online peers already
+	// hold localHave and every failure in this round was an absent/backoff peer
+	// (no transient online failures). Solo-held / unanchored rooms keep their
+	// fast cadence and never give up.
+	coveredNow := d.coveredPeerCount(aid, gid, others, localHave)
+	allOthersTried := len(tried) >= len(others)
+	anchoredNow := coveredNow >= needAnchored || (coveredNow >= 1 && allOthersTried)
+	reqSucceeded := needAnchored
+	if allOthersTried && reqSucceeded > 1 {
+		reqSucceeded = 1
+	}
+	roomOK := okAll || (anchoredNow && transientFails == 0 && succeededPeers >= reqSucceeded)
+	var minBackoffWait time.Duration
+	if !roomOK && !deferred && len(tried) > 0 && allOthersTried && transientFails == 0 && succeededPeers == 0 {
+		minBackoffWait = d.minPeerBackoffRemaining(aid, tried, nr, anchoredNow, coldAge)
+	}
+	d.finishRoundWithMinWait(aid, gid, authored, roomOK, deferred, received, minBackoffWait)
+}
+
+func (d *Daemon) minPeerBackoffRemaining(local a2al.Address, peers map[a2al.Address]struct{}, nr, anchored bool, coldAge time.Duration) time.Duration {
+	var minRem time.Duration
+	for p := range peers {
+		var pRem time.Duration
+		if d.connPool != nil {
+			if r := d.connPool.backoffRemaining(local, p, nr); r > pRem {
+				pRem = r
+			}
+		}
+		if d.peerObs != nil {
+			if r := d.peerObs.noEndpointRemainingFor(p, anchored, coldAge); r > pRem {
+				pRem = r
+			}
+			if r := d.peerObs.noAgentRemaining(p); r > pRem {
+				pRem = r
+			}
+		}
+		if pRem <= 0 {
+			return 0
+		}
+		if minRem == 0 || pRem < minRem {
+			minRem = pRem
+		}
+	}
+	if minRem > alignProbeMax {
+		minRem = alignProbeMax
+	}
+	return minRem
+}
+
+func (d *Daemon) augmentCoolingPeers(local a2al.Address, peers []a2al.Address, nr bool, cooling map[a2al.Address]struct{}) map[a2al.Address]struct{} {
+	for _, p := range peers {
+		if _, already := cooling[p]; already {
+			continue
+		}
+		cool := false
+		if d.connPool != nil && d.connPool.inBackoff(local, p, nr) {
+			cool = true
+		} else if d.peerObs != nil && d.peerObs.hasRecentAbsentSignal(p) {
+			cool = true
+		}
+		if !cool {
+			continue
+		}
+		if cooling == nil {
+			cooling = make(map[a2al.Address]struct{}, len(peers))
+		}
+		cooling[p] = struct{}{}
+	}
+	return cooling
+}
+
+func (d *Daemon) coveredPeerCount(local a2al.Address, gid [32]byte, others []a2al.Address, localHave uint64) int {
+	if localHave == 0 {
+		return 0
+	}
+	d.alignMu.Lock()
+	defer d.alignMu.Unlock()
+	covered := 0
+	for _, p := range others {
+		if st := d.alignPeers[alignPeerKey{local, p, gid}]; st != nil && st.peerCoveredCount >= localHave {
+			covered++
+		}
+	}
+	return covered
+}
+
+// isAbsentPeerFailure reports whether serr reflects a confirmed/persistent
+// absent peer (ErrNoEndpoint, Hub ErrNoAgent, or persistent >=2 consecutive
+// dial failures in connPool backoff) as opposed to a first transient glitch.
+func (d *Daemon) isAbsentPeerFailure(local, peer a2al.Address, nr bool, serr error) bool {
+	if errors.Is(serr, errGroupPeerInBackoff) || errors.Is(serr, dht.ErrNoEndpoint) || errors.Is(serr, host.ErrNoAgent) {
+		return true
+	}
+	if d.connPool != nil && d.connPool.failCountInBackoff(local, peer, nr) >= 2 {
+		return true
+	}
+	return false
 }
 
 func (d *Daemon) finishRound(aid a2al.Address, gid [32]byte, authored, okAll, deferred bool, received int) {
+	d.finishRoundWithMinWait(aid, gid, authored, okAll, deferred, received, 0)
+}
+
+func (d *Daemon) finishRoundWithMinWait(aid a2al.Address, gid [32]byte, authored, okAll, deferred bool, received int, minWait time.Duration) {
 	now := time.Now()
 	d.alignMu.Lock()
 	st := d.groupStateLocked(aid, gid)
@@ -440,7 +671,11 @@ func (d *Daemon) finishRound(aid a2al.Address, gid [32]byte, authored, okAll, de
 	} else if deferred {
 		st.due = now.Add(alignTickPeriod)
 	} else {
-		st.due = now.Add(st.backoff)
+		wait := st.backoff
+		if minWait > wait {
+			wait = minWait
+		}
+		st.due = now.Add(wait)
 	}
 	d.alignMu.Unlock()
 }
@@ -473,13 +708,17 @@ func (d *Daemon) clearPeerInflight(local, peer a2al.Address, gid [32]byte) {
 }
 
 func (d *Daemon) alignWithPeer(ctx context.Context, local a2al.Address, gid [32]byte, peer a2al.Address, localStore *group.Store) (int, error) {
+	return d.alignWithPeerOpts(ctx, local, gid, peer, localStore, groupSyncOpts{})
+}
+
+func (d *Daemon) alignWithPeerOpts(ctx context.Context, local a2al.Address, gid [32]byte, peer a2al.Address, localStore *group.Store, opts groupSyncOpts) (int, error) {
 	d.regMu.RLock()
 	isLocal := d.reg != nil && d.reg.Get(peer) != nil
 	d.regMu.RUnlock()
 	if isLocal {
 		peerStore, err := d.groups.Open(peer, gid)
 		if err != nil {
-			return d.SyncGroupWith(ctx, gid, local, peer)
+			return d.syncGroupWithOpts(ctx, gid, local, peer, opts)
 		}
 		prevPeer := peerStore.MaxSeq()
 		prevLocal := localStore.MaxSeq()
@@ -506,7 +745,7 @@ func (d *Daemon) alignWithPeer(ctx context.Context, local a2al.Address, gid [32]
 		_ = n
 		return got, nil
 	}
-	return d.SyncGroupWith(ctx, gid, local, peer)
+	return d.syncGroupWithOpts(ctx, gid, local, peer, opts)
 }
 
 func alignMemberList(members map[a2al.Address]group.MemberRole, self a2al.Address) []a2al.Address {

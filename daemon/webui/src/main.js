@@ -64,13 +64,19 @@ function openModal({ title, body, footer, wide, cls, noBackdropClose, onMount, o
   backdrop.appendChild(modal);
   document.body.appendChild(backdrop);
 
+  let closed = false;
   function close() {
-    onClose?.();
+    if (closed) return;
+    closed = true;
     document.removeEventListener('keydown', onKey);
     backdrop.remove();
+    onClose?.();
   }
   function onKey(e) {
-    if (e.key === 'Escape') close();
+    if (e.key !== 'Escape') return;
+    const modals = document.querySelectorAll('.modal-backdrop');
+    if (modals.length && modals[modals.length - 1] !== backdrop) return;
+    close();
   }
   document.addEventListener('keydown', onKey);
 

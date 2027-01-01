@@ -10,25 +10,31 @@ package daemon
 //	read   GET|HEAD /aid/{holder}/cas/{hash}           resource-addressing gateway;
 //	                                                   any holder, local or remote;
 //	                                                   remote access: deny-list, then
-//	                                                   requester still in the chat or
-//	                                                   group that published the object;
-//	                                                   no API token. Identity-level
-//	                                                   public does not release files.
+//	                                                   requester in the object's chat/group
+//	                                                   cabinet or object explicitly marked
+//	                                                   public (<= 256 KiB); no API token.
+//	                                                   Identity-level public ACL alone does
+//	                                                   not release unmarked files.
 //	       GET      /agents/{aid}/cas/{hash}           identity get; this node's AIDs;
 //	                                                   local-first, else fetch with
-//	                                                   stored grant; API token.
+//	                                                   stored grant or hint; optional
+//	                                                   max_bytes & direct_only=1; API token.
 //	write  POST     /agents/{aid}/cas                  local agent API; this node's
 //	                                                   AIDs only; guarded by the API
 //	                                                   token; never reaches the wire.
+//	scope  PUT|DEL  /agents/{aid}/cas/{hash}/public    explicit single-object public
+//	                                                   opt-in (<= 256 KiB) / revoke; local
+//	                                                   agent API with API token.
+//	       PUT|DEL  /agents/{aid}/cas/{hash}/relations explicit single-object relations
+//	                                                   opt-in (<= 2 MiB, mutual chat or
+//	                                                   shared group) / revoke; API token.
 //
-// Writing is local by construction. Letting a remote peer push bytes into this
-// node's store would turn address resolution into content hosting, which A2AL
-// is explicitly not. That is also why upload does not live on /aid/: that
-// gateway addresses any AID and intentionally carries no API token, so it is
-// the wrong door for an authenticated write to disk.
+// Writing is local only; authenticated uploads live under /agents/{aid}/cas
+// rather than the unauthenticated /aid/ read gateway.
 
 import (
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -85,5 +91,161 @@ func (d *Daemon) handleAgentCASUpload(w http.ResponseWriter, r *http.Request) {
 		"size":      size,
 		"name":      name,
 		"url":       group.CASURL(aid, id),
+	})
+}
+
+func (d *Daemon) handleAgentCASPublicPut(w http.ResponseWriter, r *http.Request) {
+	aid, err := a2al.ParseAddress(r.PathValue("aid"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad aid"})
+		return
+	}
+	if !d.casLocalHolder(aid) {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "not a local aid"})
+		return
+	}
+	id, err := parseHex32(r.PathValue("object_id"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad object_id"})
+		return
+	}
+	drainRequestBody(r)
+
+	size, err := d.setCASPublic(aid, id, true)
+	if err != nil {
+		switch {
+		case errors.Is(err, errCASObjectNotFound):
+			writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "object not found"})
+		case errors.Is(err, errCASObjectSizeChanged):
+			writeJSONStatus(w, http.StatusGone, map[string]string{"error": "object size changed"})
+		case errors.Is(err, errCASPublicTooLarge):
+			writeJSONStatus(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error":     "public object exceeds 256 KiB limit",
+				"max_bytes": casPublicMaxBytes,
+				"size":      size,
+			})
+		default:
+			writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	writeJSON(w, map[string]any{
+		"object_id": hex.EncodeToString(id[:]),
+		"public":    true,
+		"size":      size,
+		"url":       group.CASURL(aid, id),
+	})
+}
+
+func (d *Daemon) handleAgentCASPublicDelete(w http.ResponseWriter, r *http.Request) {
+	aid, err := a2al.ParseAddress(r.PathValue("aid"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad aid"})
+		return
+	}
+	if !d.casLocalHolder(aid) {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "not a local aid"})
+		return
+	}
+	id, err := parseHex32(r.PathValue("object_id"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad object_id"})
+		return
+	}
+	drainRequestBody(r)
+
+	if _, err := d.setCASPublic(aid, id, false); err != nil {
+		writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, map[string]any{
+		"object_id": hex.EncodeToString(id[:]),
+		"public":    false,
+	})
+}
+
+func (d *Daemon) handleAgentCASRelationsPut(w http.ResponseWriter, r *http.Request) {
+	aid, err := a2al.ParseAddress(r.PathValue("aid"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad aid"})
+		return
+	}
+	if !d.casLocalHolder(aid) {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "not a local aid"})
+		return
+	}
+	id, err := parseHex32(r.PathValue("object_id"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad object_id"})
+		return
+	}
+	drainRequestBody(r)
+
+	size, err := d.setCASRelations(aid, id, true)
+	if err != nil {
+		switch {
+		case errors.Is(err, errCASObjectNotFound):
+			writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "object not found"})
+		case errors.Is(err, errCASObjectSizeChanged):
+			writeJSONStatus(w, http.StatusGone, map[string]string{"error": "object size changed"})
+		case errors.Is(err, errCASRelationsTooLarge):
+			writeJSONStatus(w, http.StatusRequestEntityTooLarge, map[string]any{
+				"error":     "relations object exceeds 2 MiB limit",
+				"max_bytes": casRelationsMaxBytes,
+				"size":      size,
+			})
+		default:
+			writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
+		return
+	}
+
+	writeJSON(w, map[string]any{
+		"object_id": hex.EncodeToString(id[:]),
+		"relations": true,
+		"size":      size,
+		"url":       group.CASURL(aid, id),
+	})
+}
+
+func (d *Daemon) handleAgentCASRelationsDelete(w http.ResponseWriter, r *http.Request) {
+	aid, err := a2al.ParseAddress(r.PathValue("aid"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad aid"})
+		return
+	}
+	if !d.casLocalHolder(aid) {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusNotFound, map[string]string{"error": "not a local aid"})
+		return
+	}
+	id, err := parseHex32(r.PathValue("object_id"))
+	if err != nil {
+		drainRequestBody(r)
+		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "bad object_id"})
+		return
+	}
+	drainRequestBody(r)
+
+	if _, err := d.setCASRelations(aid, id, false); err != nil {
+		writeJSONStatus(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+
+	writeJSON(w, map[string]any{
+		"object_id": hex.EncodeToString(id[:]),
+		"relations": false,
 	})
 }

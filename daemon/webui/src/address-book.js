@@ -10,6 +10,7 @@ let aliases = {};
 let favorites = [];
 let imported = false;
 let persistTimer = 0;
+let dirty = false;
 
 export function getAliases() {
   return aliases;
@@ -24,11 +25,13 @@ export function setAliasInBook(aid, alias) {
   const trimmed = String(alias || '').trim();
   if (trimmed) aliases[aid] = trimmed;
   else delete aliases[aid];
+  dirty = true;
   schedulePersist();
 }
 
 export function setFavorites(list) {
   favorites = Array.isArray(list) ? list : [];
+  dirty = true;
   schedulePersist();
 }
 
@@ -43,7 +46,16 @@ export function schedulePersist() {
   }, 300);
 }
 
+/** Flush any pending address-book write immediately to /node/address-book. */
+export async function flushAddressBook() {
+  clearTimeout(persistTimer);
+  persistTimer = 0;
+  if (!dirty) return;
+  await persistNow();
+}
+
 async function persistNow() {
+  dirty = false;
   try {
     const saved = await api('/node/address-book', {
       method: 'PUT',
@@ -51,6 +63,7 @@ async function persistNow() {
     });
     applyRemote(saved);
   } catch (e) {
+    dirty = true;
     toast(t('common.error', { msg: e.message || e }), 'err');
   }
 }

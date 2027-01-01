@@ -1,4 +1,4 @@
-import { setAliasOf, ensureAlias } from '../util.js';
+import { setAliasOf } from '../util.js';
 import { getFavorites, setFavorites } from '../address-book.js';
 
 export function loadFavs() {
@@ -12,13 +12,14 @@ export function isFaved(aid) {
 /**
  * Add an AID to favorites.
  * Returns { added: true } or { added: false, reason: 'dup' }.
- * Alias is stored in the central map (util.js), not on the fav entry.
+ * Only stores a local remark when the user explicitly supplied one — never
+ * writes an auto-generated placeholder into address_book.json.
  */
 export function addFav(aid, alias, skill, protocols) {
   const list = loadFavs().slice();
   if (list.some((f) => f.aid === aid)) return { added: false, reason: 'dup' };
-  if (alias) setAliasOf(aid, alias);
-  else ensureAlias(aid);
+  const trimmed = String(alias || '').trim();
+  if (trimmed) setAliasOf(aid, trimmed);
   const id = list.length === 0 ? 1 : Math.max(...list.map((f) => f.id)) + 1;
   list.push({
     id,

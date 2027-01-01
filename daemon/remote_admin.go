@@ -66,10 +66,7 @@ func (d *Daemon) remoteAdminEnabled() bool {
 }
 
 func (d *Daemon) remoteAdminServiceTCP() string {
-	addr := ""
-	if d.cfg != nil {
-		addr = strings.TrimSpace(d.cfg.APIAddr)
-	}
+	addr := d.effectiveAPIAddr()
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || port == "" {
 		return "127.0.0.1:2121"

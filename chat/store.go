@@ -37,25 +37,26 @@ const (
 	KindText = "text"
 	KindFile = "file"
 
-	PendingCap    = 32
-	IgnoreTTL     = 72 * time.Hour
-	DingMerge     = time.Hour
-	NoteMaxRunes  = 80
-	DefaultLimit  = 50
-	PurposeInvite = "chat.invite"
-	PowMaxAge     = 24 * time.Hour
+	PendingCap           = 32
+	IgnoreTTL            = 72 * time.Hour
+	DingMerge            = time.Hour
+	NoteMaxRunes         = 80
+	DefaultLimit         = 50
+	DefaultMaxLoadedLogs = 64
+	PurposeInvite        = "chat.invite"
+	PowMaxAge            = 24 * time.Hour
 )
 
 var (
-	ErrSelf        = errors.New("chat: cannot message this identity")
+	ErrSelf        = errors.New("chat: cannot message the same identity as both aid and peer")
 	ErrNotFriends  = errors.New("not_friends: the peer is not on this identity's chat list — call chat_request first")
-	ErrAlready     = errors.New("chat: already requested or friends")
-	ErrBlocked     = errors.New("chat: this peer is blocked")
-	ErrNotPending  = errors.New("chat: no pending invite from that peer")
-	ErrPendingFull = errors.New("chat: pending invite list is full")
-	ErrHasInbound  = errors.New("chat: inbound invite already pending")
-	ErrBadState    = errors.New("chat: invalid roster state")
-	ErrSignaling   = errors.New("chat: signaling not delivered")
+	ErrAlready     = errors.New("chat: already requested or friends — check chat_contacts")
+	ErrBlocked     = errors.New("chat: this peer is blocked — remove the block before messaging or requesting")
+	ErrNotPending  = errors.New("chat: no pending invite for this peer — check chat_contacts (use chat_remove or chat_block if already friends)")
+	ErrPendingFull = errors.New("chat: pending invite list is full — accept or refuse pending invites from chat_contacts first")
+	ErrHasInbound  = errors.New("chat: inbound invite already pending — call chat_accept or chat_refuse")
+	ErrBadState    = errors.New("chat: invalid roster state — check chat_contacts")
+	ErrSignaling   = errors.New("chat: signaling not delivered — check peer reachability and retry")
 )
 
 type RosterEntry struct {
@@ -92,15 +93,25 @@ type Store struct {
 	mu  sync.Mutex
 	now func() time.Time
 
-	roster map[a2al.Address]RosterEntry
-	logs   map[a2al.Address]*peerLog
+	roster        map[a2al.Address]RosterEntry
+	logs          map[a2al.Address]*peerLog
+	maxLoadedLogs int
+	accessSeq     uint64
 }
 
 type peerLog struct {
-	recs        []Rec
-	epoch       uint64
-	next        uint64
-	legacyEpoch bool // in-memory derived state; true for upgraded legacy logs until peer sends Epoch != 0
+	metas        []recMeta
+	inDedup      map[inDedupKey][]int // (author, epoch, seq) -> indices in metas
+	outIndex     map[outKey]int       // (epoch, seq) -> index in metas
+	prunedMaxSeq map[prunedKey]uint64 // highest pruned inbound Seq per (author, epoch)
+	unsent       []int                // indices of DirOut && StatusLocal entries in metas order
+	maxInSeq     uint64               // cached max inbound Seq across all epochs
+	baseIdx      uint64               // number of pruned leading entries (0 when unpruned)
+	logEnd       int64                // byte offset for next append in messages.log
+	lastAccess   uint64               // monotonic LRU access counter
+	epoch        uint64
+	next         uint64
+	legacyEpoch  bool // in-memory derived state; true for upgraded legacy logs until peer sends Epoch != 0
 }
 
 type rosterFile struct {
@@ -143,10 +154,11 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{
-		dir:    dir,
-		now:    time.Now,
-		roster: make(map[a2al.Address]RosterEntry),
-		logs:   make(map[a2al.Address]*peerLog),
+		dir:           dir,
+		now:           time.Now,
+		roster:        make(map[a2al.Address]RosterEntry),
+		logs:          make(map[a2al.Address]*peerLog),
+		maxLoadedLogs: DefaultMaxLoadedLogs,
 	}
 	if err := s.loadRoster(); err != nil {
 		return nil, err
@@ -159,6 +171,129 @@ func (s *Store) SetNow(fn func() time.Time) {
 	s.mu.Lock()
 	s.now = fn
 	s.mu.Unlock()
+}
+
+// Close releases cached in-memory peer log indexes. The Store remains safe to
+// discard after Close.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.logs)
+	return nil
+}
+
+// SetMaxLoadedLogs configures the LRU bound on simultaneously cached per-peer
+// in-memory log indexes. Values <= 0 disable eviction.
+func (s *Store) SetMaxLoadedLogs(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maxLoadedLogs = n
+	s.evictExcessLogsLocked(a2al.Address{}, false)
+}
+
+// LoadedLogCount returns the number of peer log indexes currently cached in RAM.
+func (s *Store) LoadedLogCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.logs)
+}
+
+// BaseIdx returns the number of pruned leading log entries for peer (0 when
+// unpruned). The oldest remaining record has Idx = BaseIdx + 1.
+func (s *Store) BaseIdx(peer a2al.Address) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl, err := s.loadLogLocked(peer)
+	if err != nil {
+		return 0
+	}
+	return pl.baseIdx
+}
+
+// PruneBefore explicitly prunes local chat history for peer strictly before
+// beforeIdx (1-based local Idx), compacting messages.log atomically.
+//
+// Invariants preserved unconditionally:
+//   - Never deletes any DirOut record still in StatusLocal (Unsent); if an
+//     unsent record lies before beforeIdx, pruning stops immediately before it
+//     and sets KeptUnsent=true so Idx remains contiguous.
+//   - Preserves outbound (Epoch, Next), legacyEpoch state, and monotonic Idx /
+//     ReadIdx / after_seq cursors (via BaseIdx).
+//   - Records highest pruned inbound Seq per (Author, Epoch) in prunedMaxSeq so
+//     re-delivered old messages still deduplicate instead of resurrecting.
+func (s *Store) PruneBefore(peer a2al.Address, beforeIdx uint64) (PruneResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pl, err := s.loadLogLocked(peer)
+	if err != nil {
+		return PruneResult{}, err
+	}
+	total := pl.totalLen()
+	if beforeIdx <= pl.baseIdx+1 || len(pl.metas) == 0 {
+		return PruneResult{
+			BaseIdx:   pl.baseIdx,
+			Total:     total,
+			Remaining: len(pl.metas),
+		}, nil
+	}
+
+	targetIdx := beforeIdx
+	if targetIdx > total+1 {
+		targetIdx = total + 1
+	}
+	dropCount := int(targetIdx - 1 - pl.baseIdx)
+	if dropCount > len(pl.metas) {
+		dropCount = len(pl.metas)
+	}
+
+	keptUnsent := false
+	if len(pl.unsent) > 0 && pl.unsent[0] < dropCount {
+		dropCount = pl.unsent[0]
+		keptUnsent = true
+	}
+	if dropCount <= 0 {
+		return PruneResult{
+			BaseIdx:    pl.baseIdx,
+			Total:      total,
+			Remaining:  len(pl.metas),
+			KeptUnsent: keptUnsent,
+		}, nil
+	}
+
+	// Copy existing watermarks and fold dropped inbound records into them.
+	newWatermarks := make(map[prunedKey]uint64, len(pl.prunedMaxSeq)+4)
+	for k, v := range pl.prunedMaxSeq {
+		newWatermarks[k] = v
+	}
+	for i := 0; i < dropCount; i++ {
+		m := pl.metas[i]
+		if !m.isIn || m.Seq == 0 {
+			continue
+		}
+		author := m.Author
+		if author == (a2al.Address{}) {
+			author = peer
+		}
+		pk := prunedKey{author: author, epoch: m.Epoch}
+		if m.Seq > newWatermarks[pk] {
+			newWatermarks[pk] = m.Seq
+		}
+	}
+
+	reloaded, err := s.rewritePrunedLogLocked(peer, pl, dropCount, newWatermarks)
+	if err != nil {
+		return PruneResult{}, err
+	}
+	s.accessSeq++
+	reloaded.lastAccess = s.accessSeq
+	s.logs[peer] = reloaded
+	return PruneResult{
+		Pruned:     dropCount,
+		BaseIdx:    reloaded.baseIdx,
+		Total:      reloaded.totalLen(),
+		Remaining:  len(reloaded.metas),
+		KeptUnsent: keptUnsent,
+	}, nil
 }
 
 func (s *Store) Get(peer a2al.Address) (RosterEntry, bool) {
@@ -239,7 +374,7 @@ func (s *Store) MarkRead(peer a2al.Address, scannedTo uint64) error {
 	if err != nil {
 		return err
 	}
-	n := uint64(len(pl.recs))
+	n := pl.totalLen()
 	if scannedTo == 0 || scannedTo > n {
 		scannedTo = n
 	}
@@ -260,16 +395,17 @@ func (s *Store) unreadLocked(peer a2al.Address) int {
 	if err != nil {
 		return 0
 	}
-	start := int(e.ReadIdx)
-	if start < 0 {
-		start = 0
-	}
-	if start > len(pl.recs) {
-		start = len(pl.recs)
+	var start int
+	if e.ReadIdx > pl.baseIdx {
+		rel := e.ReadIdx - pl.baseIdx
+		if rel >= uint64(len(pl.metas)) {
+			return 0
+		}
+		start = int(rel)
 	}
 	n := 0
-	for i := start; i < len(pl.recs); i++ {
-		if pl.recs[i].Dir == DirIn {
+	for i := start; i < len(pl.metas); i++ {
+		if pl.metas[i].isIn {
 			n++
 		}
 	}
@@ -414,29 +550,46 @@ func (s *Store) AppendOut(peer a2al.Address, rec Rec) (Rec, error) {
 	if err != nil {
 		return Rec{}, err
 	}
-	if pl.epoch == 0 && !pl.legacyEpoch {
-		ep, err := newLogEpoch()
+	ep := pl.epoch
+	nextSeq := pl.next
+	if ep == 0 && !pl.legacyEpoch {
+		var err error
+		ep, err = newLogEpoch()
 		if err != nil {
 			return Rec{}, err
 		}
-		pl.epoch = ep
-		pl.next = 1
+		nextSeq = 1
 	}
-	if pl.next == 0 {
-		pl.next = 1
+	if nextSeq == 0 {
+		nextSeq = 1
 	}
-	rec.Epoch = pl.epoch
-	rec.Seq = pl.next
-	pl.next++
+	rec.Epoch = ep
+	rec.Seq = nextSeq
 	rec.Dir = DirOut
 	if rec.TS == 0 {
 		rec.TS = s.now().UnixMilli()
 	}
 	rec.Status = StatusLocal
-	pl.recs = append(pl.recs, rec)
-	if err := s.saveLogLocked(peer, pl); err != nil {
+
+	w := recToWire(rec)
+	off, sz, err := s.appendFrameLocked(peer, pl, chatLogFrame{
+		Type: chatFrameRec,
+		Rec:  &w,
+	})
+	if err != nil {
 		return Rec{}, err
 	}
+	pl.epoch = ep
+	pl.next = nextSeq + 1
+	pl.indexRecordLocked(peer, recMeta{
+		Epoch:  rec.Epoch,
+		Seq:    rec.Seq,
+		Author: rec.Author,
+		offset: off,
+		size:   sz,
+		isIn:   false,
+		sent:   false,
+	})
 	return rec, nil
 }
 
@@ -462,24 +615,34 @@ func (s *Store) AppendIn(peer a2al.Address, rec Rec) (dup bool, unreadEdge bool,
 	if author == (a2al.Address{}) {
 		author = peer
 	}
+	if rec.Seq > 0 {
+		if wm := pl.prunedMaxSeq[prunedKey{author: author, epoch: rec.Epoch}]; wm > 0 && rec.Seq <= wm {
+			return true, false, false, nil
+		}
+	}
 	var legacySeqHit bool
-	for _, r := range pl.recs {
-		if r.Dir != DirIn || r.Epoch != rec.Epoch || r.Seq != rec.Seq {
-			continue
-		}
-		ra := r.Author
-		if ra == (a2al.Address{}) {
-			ra = peer
-		}
-		if ra != author {
-			continue
-		}
+	key := inDedupKey{author: author, epoch: rec.Epoch, seq: rec.Seq}
+	if idxs := pl.inDedup[key]; len(idxs) > 0 {
 		if rec.Epoch != 0 || rec.Seq == 0 {
 			return true, false, false, nil
 		}
-		if recSamePayload(r, rec) {
-			return true, false, false, nil
+		// Legacy epoch=0, seq!=0 collision: read only the matching candidate
+		// records from disk to distinguish exact retry from post-wipe conflict.
+		f, ferr := os.Open(s.messagesLogPath(peer))
+		if ferr != nil {
+			return false, false, false, ferr
 		}
+		for _, idx := range idxs {
+			existing, rerr := readRecAt(f, pl.metas[idx])
+			if rerr != nil {
+				continue
+			}
+			if recSamePayload(existing, rec) {
+				_ = f.Close()
+				return true, false, false, nil
+			}
+		}
+		_ = f.Close()
 		legacySeqHit = true
 	}
 	rec.LegacyConflict = legacySeqHit
@@ -489,11 +652,22 @@ func (s *Store) AppendIn(peer a2al.Address, rec Rec) (dup bool, unreadEdge bool,
 	if rec.TS == 0 {
 		rec.TS = s.now().UnixMilli()
 	}
-	pl.recs = append(pl.recs, rec)
-	if err := s.saveLogLocked(peer, pl); err != nil {
-		pl.recs = pl.recs[:len(pl.recs)-1]
+	w := recToWire(rec)
+	off, sz, err := s.appendFrameLocked(peer, pl, chatLogFrame{
+		Type: chatFrameRec,
+		Rec:  &w,
+	})
+	if err != nil {
 		return false, false, false, err
 	}
+	pl.indexRecordLocked(peer, recMeta{
+		Epoch:  rec.Epoch,
+		Seq:    rec.Seq,
+		Author: rec.Author,
+		offset: off,
+		size:   sz,
+		isIn:   true,
+	})
 	if rec.Epoch != 0 {
 		pl.legacyEpoch = false
 	}
@@ -508,12 +682,18 @@ func (s *Store) MarkSent(peer a2al.Address, epoch, seq uint64) error {
 	if err != nil {
 		return err
 	}
-	for i := range pl.recs {
-		if pl.recs[i].Dir == DirOut && pl.recs[i].Epoch == epoch && pl.recs[i].Seq == seq {
-			pl.recs[i].Status = StatusSent
-			return s.saveLogLocked(peer, pl)
-		}
+	idx, ok := pl.outIndex[outKey{epoch: epoch, seq: seq}]
+	if !ok || pl.metas[idx].sent {
+		return nil
 	}
+	if _, _, err := s.appendFrameLocked(peer, pl, chatLogFrame{
+		Type:  chatFrameSent,
+		Epoch: epoch,
+		Seq:   seq,
+	}); err != nil {
+		return err
+	}
+	pl.applySentLocked(epoch, seq)
 	return nil
 }
 
@@ -521,14 +701,22 @@ func (s *Store) Unsent(peer a2al.Address) []Rec {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pl, err := s.loadLogLocked(peer)
+	if err != nil || len(pl.unsent) == 0 {
+		return nil
+	}
+	f, err := os.Open(s.messagesLogPath(peer))
 	if err != nil {
 		return nil
 	}
-	var out []Rec
-	for _, r := range pl.recs {
-		if r.Dir == DirOut && r.Status == StatusLocal {
-			out = append(out, r)
+	defer func() { _ = f.Close() }()
+
+	out := make([]Rec, 0, len(pl.unsent))
+	for _, idx := range pl.unsent {
+		r, err := readRecAt(f, pl.metas[idx])
+		if err != nil {
+			continue
 		}
+		out = append(out, r)
 	}
 	return out
 }
@@ -540,7 +728,7 @@ func (s *Store) Len(peer a2al.Address) int {
 	if err != nil {
 		return 0
 	}
-	return len(pl.recs)
+	return int(pl.totalLen())
 }
 
 func (s *Store) Read(peer a2al.Address, after uint64, limit int) (out []Rec, scannedTo uint64, hasMore bool) {
@@ -550,28 +738,41 @@ func (s *Store) Read(peer a2al.Address, after uint64, limit int) (out []Rec, sca
 	if err != nil {
 		return nil, after, false
 	}
-	n := len(pl.recs)
-	start := int(after)
-	if start < 0 {
-		start = 0
+	total := pl.totalLen()
+	if after >= total {
+		return nil, total, false
 	}
-	if start > n {
-		start = n
+	var start int
+	if after > pl.baseIdx {
+		start = int(after - pl.baseIdx)
 	}
 	if limit <= 0 {
 		limit = DefaultLimit
 	}
+	n := len(pl.metas)
 	end := start + limit
 	if end > n {
 		end = n
 	}
+	if start >= end {
+		return nil, pl.baseIdx + uint64(end), end < n
+	}
+	f, err := os.Open(s.messagesLogPath(peer))
+	if err != nil {
+		return nil, after, false
+	}
+	defer func() { _ = f.Close() }()
+
 	out = make([]Rec, 0, end-start)
 	for i := start; i < end; i++ {
-		r := pl.recs[i]
-		r.Idx = uint64(i + 1)
+		r, err := readRecAt(f, pl.metas[i])
+		if err != nil {
+			continue
+		}
+		r.Idx = pl.baseIdx + uint64(i+1)
 		out = append(out, r)
 	}
-	return out, uint64(end), end < n
+	return out, pl.baseIdx + uint64(end), end < n
 }
 
 // MaxInSeq is a legacy diagnostic helper returning the largest inbound Seq
@@ -584,13 +785,7 @@ func (s *Store) MaxInSeq(peer a2al.Address) uint64 {
 	if err != nil {
 		return 0
 	}
-	var max uint64
-	for _, r := range pl.recs {
-		if r.Dir == DirIn && r.Seq > max {
-			max = r.Seq
-		}
-	}
-	return max
+	return pl.maxInSeq
 }
 
 func (s *Store) sweepLocked() {
@@ -614,10 +809,6 @@ func (s *Store) rosterPath() string {
 
 func (s *Store) peerDir(peer a2al.Address) string {
 	return filepath.Join(s.dir, "peers", hex.EncodeToString(peer[:]))
-}
-
-func (s *Store) logPath(peer a2al.Address) string {
-	return filepath.Join(s.peerDir(peer), "log.cbor")
 }
 
 func (s *Store) loadRoster() error {
@@ -658,93 +849,81 @@ func (s *Store) saveRosterLocked() error {
 	return writeCBOR(s.rosterPath(), f)
 }
 
-func (s *Store) loadLogLocked(peer a2al.Address) (*peerLog, error) {
-	if pl, ok := s.logs[peer]; ok {
-		return pl, nil
+func (s *Store) evictExcessLogsLocked(keep a2al.Address, hasKeep bool) {
+	if s.maxLoadedLogs <= 0 {
+		return
 	}
-	pl := &peerLog{next: 1}
-	b, err := os.ReadFile(s.logPath(peer))
-	if err != nil {
-		if os.IsNotExist(err) {
-			s.logs[peer] = pl
-			return pl, nil
+	for len(s.logs) > s.maxLoadedLogs {
+		// Prefer evicting peers with no pending unsent messages; fall back to
+		// pure LRU across all cached peers if every cached peer has unsent work.
+		var victim a2al.Address
+		var victimSeq uint64
+		found := false
+		for pass := 0; pass < 2 && !found; pass++ {
+			for p, pl := range s.logs {
+				if hasKeep && p == keep {
+					continue
+				}
+				if pass == 0 && len(pl.unsent) > 0 {
+					continue
+				}
+				if !found || pl.lastAccess < victimSeq {
+					victim = p
+					victimSeq = pl.lastAccess
+					found = true
+				}
+			}
 		}
-		return nil, err
+		if !found {
+			break
+		}
+		delete(s.logs, victim)
 	}
-	var f logFile
-	if err := cbor.Unmarshal(b, &f); err != nil {
-		return nil, err
-	}
-	pl.epoch = f.Epoch
-	pl.next = f.Next
-	if pl.next == 0 {
-		pl.next = 1
-	}
-	var hasLegacyOut, peerSupportsEpoch bool
-	for _, w := range f.Recs {
-		r := Rec{
-			Epoch:          w.Epoch,
-			Seq:            w.Seq,
-			Dir:            w.Dir,
-			TS:             w.TS,
-			Kind:           w.Kind,
-			Body:           w.Body,
-			Name:           w.Name,
-			Size:           w.Size,
-			Status:         w.Status,
-			Grant:          w.Grant,
-			LegacyConflict: w.LegacyConflict,
-		}
-		if len(w.Ref) == 32 {
-			copy(r.Ref[:], w.Ref)
-		}
-		if len(w.Author) == len(a2al.Address{}) {
-			copy(r.Author[:], w.Author)
-		}
-		pl.recs = append(pl.recs, r)
-		if r.Dir == DirOut && r.Epoch == 0 {
-			hasLegacyOut = true
-		}
-		if r.Dir == DirIn && r.Epoch != 0 {
-			peerSupportsEpoch = true
-		}
-		if r.Dir == DirOut && r.Epoch == pl.epoch && r.Seq >= pl.next {
-			pl.next = r.Seq + 1
-		}
-	}
-	pl.legacyEpoch = f.Epoch == 0 && (f.Next > 1 || hasLegacyOut) && !peerSupportsEpoch
-	s.logs[peer] = pl
-	return pl, nil
 }
 
-func (s *Store) saveLogLocked(peer a2al.Address, pl *peerLog) error {
-	f := logFile{Next: pl.next, Epoch: pl.epoch, Recs: make([]recWire, 0, len(pl.recs))}
-	for _, r := range pl.recs {
-		w := recWire{
-			Epoch:          r.Epoch,
-			Seq:            r.Seq,
-			Dir:            r.Dir,
-			TS:             r.TS,
-			Kind:           r.Kind,
-			Body:           r.Body,
-			Name:           r.Name,
-			Size:           r.Size,
-			Status:         r.Status,
-			Grant:          r.Grant,
-			LegacyConflict: r.LegacyConflict,
-		}
-		if r.Ref != ([32]byte{}) {
-			w.Ref = r.Ref[:]
-		}
-		if r.Author != (a2al.Address{}) {
-			w.Author = r.Author[:]
-		}
-		f.Recs = append(f.Recs, w)
+func (s *Store) cacheLogLocked(peer a2al.Address, pl *peerLog) *peerLog {
+	s.accessSeq++
+	pl.lastAccess = s.accessSeq
+	s.logs[peer] = pl
+	s.evictExcessLogsLocked(peer, true)
+	return pl
+}
+
+func (s *Store) loadLogLocked(peer a2al.Address) (*peerLog, error) {
+	if pl, ok := s.logs[peer]; ok {
+		s.accessSeq++
+		pl.lastAccess = s.accessSeq
+		return pl, nil
 	}
-	if err := os.MkdirAll(s.peerDir(peer), 0o700); err != nil {
-		return err
+	msgPath := s.messagesLogPath(peer)
+	legacyPath := s.legacyLogPath(peer)
+
+	if _, err := os.Stat(msgPath); err == nil {
+		pl, err := s.loadMessagesLogLocked(peer, msgPath)
+		if err != nil {
+			return nil, err
+		}
+		// Clean up any leftover legacy file from an interrupted post-rename removal.
+		_ = os.Remove(legacyPath)
+		return s.cacheLogLocked(peer, pl), nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
 	}
-	return writeCBOR(s.logPath(peer), f)
+
+	if _, err := os.Stat(legacyPath); err == nil {
+		if err := s.migrateLegacyLogLocked(peer, legacyPath, msgPath); err != nil {
+			return nil, err
+		}
+		pl, err := s.loadMessagesLogLocked(peer, msgPath)
+		if err != nil {
+			return nil, err
+		}
+		return s.cacheLogLocked(peer, pl), nil
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	return s.cacheLogLocked(peer, newPeerLog()), nil
 }
 
 func writeCBOR(path string, v any) error {

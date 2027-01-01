@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/a2al/a2al"
+	"github.com/a2al/a2al/custody"
+	"github.com/a2al/a2al/dht"
 	"github.com/a2al/a2al/group"
 	"github.com/a2al/a2al/host"
 	"github.com/a2al/a2al/protocol"
@@ -21,6 +23,26 @@ import (
 )
 
 const groupSyncTimeout = 30 * time.Second
+
+// groupSyncHandshakeTimeout bounds round-0 Have exchange on an already-cached
+// live connection so a silently blackholed cached path (e.g. sudden center
+// power-off without QUIC CONNECTION_CLOSE) evicts promptly and lets alignRound
+// fail over to backup centers well within alignGroupTimeout (60s). Once peer's
+// Have arrives, the stream deadline is extended to full groupSyncTimeout (30s).
+var groupSyncHandshakeTimeout = connPoolOpenProbeTimeout
+
+// errGroupPeerInBackoff is returned by background Group sync when no live
+// connection exists and the peer is currently inside connPool dial backoff or
+// passive ErrNoEndpoint backoff. Explicit SyncGroupWith and authored pushes
+// never return this error.
+var errGroupPeerInBackoff = errors.New("group sync: peer in backoff")
+
+type groupSyncOpts struct {
+	background bool          // true for daemon background align / center push
+	anchored   bool          // true when enough online peers already cover localHave
+	authored   bool          // true on self-write round (allows one fresh Resolve when unanchored)
+	coldAge    time.Duration // quiet age from replica's latest entry TS (0 when hot/authored)
+}
 
 // errGroupSyncHandshake marks an error during the initial Have exchange before
 // any peer frame has been received. Only round-0 handshake errors that also
@@ -93,27 +115,266 @@ func (d *Daemon) acceptGroupSync(ac *host.AgentConn, str quic.Stream) {
 	}
 }
 
+// liveGroupConn returns an already-live Mode A connection for (local, remote):
+// outbound connPool first, otherwise a borrowable bidirectional inbound conn.
+// Never dials and never triggers DHT Resolve.
+func (d *Daemon) liveGroupConn(local, remote a2al.Address) (quic.Connection, bool) {
+	if d.connPool != nil {
+		if conn := d.connPool.getLiveFor(local, remote, d.disableRelayDefault()); conn != nil {
+			return conn, false
+		}
+	}
+	if d.inboundConns != nil {
+		if conn := d.inboundConns.getLive(local, remote); conn != nil {
+			return conn, true
+		}
+	}
+	return nil, false
+}
+
+// syncGroupOnLiveConn runs Group sync over an already-live QUIC connection
+// without dialing or triggering DHT Resolve.
+//
+// When isInbound is true (borrowed from inboundConns), it strictly obeys the
+// three-no's: never retains, never closes conn, and never writes connPool
+// backoff. On dead-conn errors it only deletes the dead inboundConns slot.
+// When an old peer closes a reverse a2gp stream with EOF while conn stays
+// alive (pre-a2gp reverseAllowedMagics), conn is left untouched in inboundConns
+// and fallback=true tells SyncGroupWith to fall back to the normal outbound path.
+func (d *Daemon) syncGroupOnLiveConn(
+	ctx context.Context,
+	groupID [32]byte,
+	localAID, peerAID a2al.Address,
+	store *group.Store,
+	conn quic.Connection,
+	isInbound bool,
+) (total int, fallback bool, err error) {
+	syncCtx, cancel := context.WithTimeout(ctx, groupSyncTimeout)
+	defer cancel()
+
+	open := func(octx context.Context, c quic.Connection) (quic.Stream, error) {
+		return c.OpenStreamSync(octx)
+	}
+	str, oerr := openLimited(syncCtx, conn, open)
+	if oerr != nil {
+		if isInbound {
+			if d.inboundConns != nil && isStreamDeadConnErr(ctx, conn, oerr) {
+				d.inboundConns.delete(localAID, peerAID, conn)
+			}
+			return 0, ctx.Err() == nil, fmt.Errorf("group sync: open stream (inbound): %w", oerr)
+		}
+		if d.connPool != nil && isStreamDeadConnErr(ctx, conn, oerr) {
+			d.connPool.evictUnheld(conn)
+		}
+		return 0, ctx.Err() == nil, fmt.Errorf("group sync: open stream: %w", oerr)
+	}
+	defer func() {
+		if str != nil {
+			_ = str.Close()
+		}
+	}()
+	if dl, ok := syncCtx.Deadline(); ok {
+		hsDL := time.Now().Add(groupSyncHandshakeTimeout)
+		if hsDL.Before(dl) {
+			_ = str.SetDeadline(hsDL)
+		} else {
+			_ = str.SetDeadline(dl)
+		}
+	}
+
+	if _, werr := str.Write([]byte(protocol.MagicGroupSync)); werr != nil {
+		if isInbound {
+			if d.inboundConns != nil && isStreamDeadConnErr(ctx, conn, werr) {
+				d.inboundConns.delete(localAID, peerAID, conn)
+			}
+		} else if d.connPool != nil && isStreamDeadConnErr(ctx, conn, werr) {
+			d.connPool.evictUnheld(conn)
+		}
+		return 0, ctx.Err() == nil, fmt.Errorf("group sync: write magic: %w", werr)
+	}
+	if _, werr := str.Write(groupID[:]); werr != nil {
+		if isInbound {
+			if d.inboundConns != nil && isStreamDeadConnErr(ctx, conn, werr) {
+				d.inboundConns.delete(localAID, peerAID, conn)
+			}
+		} else if d.connPool != nil && isStreamDeadConnErr(ctx, conn, werr) {
+			d.connPool.evictUnheld(conn)
+		}
+		return 0, ctx.Err() == nil, fmt.Errorf("group sync: write group_id: %w", werr)
+	}
+
+	prevMaxSeq := store.MaxSeq()
+	var syncErr error
+	const maxRounds = 20
+	for round := 0; round < maxRounds; round++ {
+		if round > 0 {
+			_ = str.Close()
+			str = nil
+			str, oerr = openLimited(syncCtx, conn, open)
+			if oerr != nil {
+				if isInbound {
+					if d.inboundConns != nil && isStreamDeadConnErr(ctx, conn, oerr) {
+						d.inboundConns.delete(localAID, peerAID, conn)
+					}
+				} else if d.connPool != nil && isStreamDeadConnErr(ctx, conn, oerr) {
+					d.connPool.evictUnheld(conn)
+				}
+				syncErr = fmt.Errorf("group sync: open continuation stream: %w", oerr)
+				break
+			}
+			_ = str.SetDeadline(time.Now().Add(groupSyncTimeout))
+			if _, werr := str.Write([]byte(protocol.MagicGroupSync)); werr != nil {
+				syncErr = fmt.Errorf("group sync: write continuation magic: %w", werr)
+				break
+			}
+			if _, werr := str.Write(groupID[:]); werr != nil {
+				syncErr = fmt.Errorf("group sync: write continuation group_id: %w", werr)
+				break
+			}
+		}
+
+		var onPeerHave func()
+		if round == 0 {
+			if dl, ok := syncCtx.Deadline(); ok {
+				curStr := str
+				onPeerHave = func() {
+					_ = curStr.SetDeadline(dl)
+				}
+			}
+		}
+		stats, serr := runGroupSyncExt(store, str, str, onPeerHave)
+		if serr != nil {
+			_ = str.Close()
+			str = nil
+			if round == 0 {
+				dead := isStreamDeadConnErr(ctx, conn, serr)
+				if isInbound {
+					if d.inboundConns != nil && dead {
+						d.inboundConns.delete(localAID, peerAID, conn)
+					}
+					// On borrowed inbound conn, either a dead conn or an early EOF
+					// (e.g. older dialer without MagicGroupSync in reverseAllowedMagics)
+					// falls back cleanly to normal outbound SyncGroupWith without
+					// touching live inboundConns or writing backoff.
+					if ctx.Err() == nil && (dead || errors.Is(serr, io.EOF) || errors.Is(serr, io.ErrUnexpectedEOF)) {
+						return 0, true, serr
+					}
+				} else if dead {
+					if d.connPool != nil {
+						d.connPool.evictUnheld(conn)
+					}
+					if ctx.Err() == nil {
+						return 0, true, serr
+					}
+				}
+			}
+			syncErr = serr
+			break
+		}
+		total += stats.Received
+		d.notePeerRound(localAID, peerAID, groupID, stats)
+
+		if stats.Received == 0 || len(store.WantedParents()) == 0 {
+			_ = str.Close()
+			str = nil
+			break
+		}
+		if round == maxRounds-1 {
+			syncErr = errors.New("group sync: did not converge within 20 rounds")
+		}
+	}
+
+	if total > 0 {
+		d.log.Debug("group sync: live complete",
+			"group", hex.EncodeToString(groupID[:4]),
+			"peer", peerAID.String(),
+			"inbound", isInbound,
+			"new", total,
+		)
+		d.notifyGroupNewEntries(localAID, peerAID, groupID, store, prevMaxSeq)
+	}
+	if syncErr != nil {
+		if total > 0 {
+			d.notePeerSync(localAID, peerAID, groupID)
+		}
+		return total, false, syncErr
+	}
+	d.notePeerSync(localAID, peerAID, groupID)
+	return total, false, nil
+}
+
 // SyncGroupWith opens an outbound QUIC stream to peerAID and runs one round of
 // Group sync for groupID. localAID must be registered with this daemon.
 //
 // Returns the number of new entries received from the peer.
 func (d *Daemon) SyncGroupWith(ctx context.Context, groupID [32]byte, localAID, peerAID a2al.Address) (int, error) {
+	return d.syncGroupWithOpts(ctx, groupID, localAID, peerAID, groupSyncOpts{})
+}
+
+func (d *Daemon) syncGroupWithOpts(ctx context.Context, groupID [32]byte, localAID, peerAID a2al.Address, opts groupSyncOpts) (int, error) {
 	store, err := d.groups.Open(localAID, groupID)
 	if err != nil {
 		return 0, fmt.Errorf("group sync: open local store: %w", err)
 	}
 
+	// Opportunistic live-connection fast path (zero dependency): if an outbound
+	// pooled connection or a borrowable bidirectional inbound connection already
+	// exists for (localAID, peerAID), reuse it directly without triggering DHT
+	// Resolve or opening a new connection. Any dead/rejected live path falls
+	// back seamlessly to the normal Resolve + acquire path below.
+	nr := d.disableRelayDefault()
+	if d.connPool != nil {
+		if liveOut := d.connPool.getLiveFor(localAID, peerAID, nr); liveOut != nil {
+			n, fb, lerr := d.syncGroupOnLiveConn(ctx, groupID, localAID, peerAID, store, liveOut, false)
+			if lerr == nil || !fb {
+				return n, lerr
+			}
+		}
+	}
+	if d.inboundConns != nil && ctx.Err() == nil {
+		if liveIn := d.inboundConns.getLive(localAID, peerAID); liveIn != nil {
+			n, fb, lerr := d.syncGroupOnLiveConn(ctx, groupID, localAID, peerAID, store, liveIn, true)
+			if lerr == nil || !fb {
+				return n, lerr
+			}
+		}
+	}
+
+	// Background pre-gate (after live-conn check, before DHT Resolve):
+	// avoid firing full DHT lookups or redundant dials on peers already inside
+	// connPool backoff, passive ErrNoEndpoint backoff, or shared ErrNoAgent
+	// backoff. Explicit SyncGroupWith bypasses this gate unconditionally; an
+	// authored write in an unanchored (solo-held) room also allows one fresh
+	// Resolve so a newly published 0x01 seq+1 can be discovered.
+	if opts.background && !(opts.authored && !opts.anchored) {
+		if d.connPool != nil && d.connPool.inBackoff(localAID, peerAID, nr) {
+			return 0, errGroupPeerInBackoff
+		}
+		if d.peerObs != nil && d.peerObs.noEndpointInBackoffFor(peerAID, opts.anchored, opts.coldAge) {
+			return 0, errGroupPeerInBackoff
+		}
+		if d.peerObs != nil && d.peerObs.noAgentInBackoff(peerAID) {
+			return 0, errGroupPeerInBackoff
+		}
+	}
+
 	// Resolve peerAID's current endpoints.
 	er, err := d.resolveEndpoint(ctx, peerAID)
 	if err != nil {
+		if errors.Is(err, dht.ErrNoEndpoint) && d.peerObs != nil {
+			d.peerObs.observeNoEndpoint(peerAID)
+		}
 		return 0, fmt.Errorf("group sync: resolve peer %s: %w", peerAID.String(), err)
+	}
+	if er != nil && er.Seq > 0 {
+		d.observeEndpointRecord(peerAID, er.Seq)
 	}
 
 	// Go through the pool rather than dialling directly: alignment
 	// hits this path once per chosen member, and a fresh handshake each time is the
 	// dominant cost. user=false so a dead peer gets a backoff record instead of
 	// being re-dialled on every pass.
-	conn, _, err := d.connPool.acquire(ctx, localAID, peerAID, er, false, false)
+	conn, _, err := d.connPool.acquire(ctx, localAID, peerAID, er, nr, false)
 	if err != nil {
 		return 0, fmt.Errorf("group sync: connect to peer: %w", err)
 	}
@@ -124,13 +385,18 @@ func (d *Daemon) SyncGroupWith(ctx context.Context, groupID [32]byte, localAID, 
 	open := func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
 		return c.OpenStreamSync(ctx)
 	}
-	conn, str, _, err := d.openPooled(syncCtx, localAID, peerAID, er, false, false, conn, open)
+	conn, str, _, err := d.openPooled(syncCtx, localAID, peerAID, er, nr, false, conn, open)
 	if err != nil {
 		return 0, fmt.Errorf("group sync: open stream: %w", err)
 	}
 	defer str.Close()
 	if dl, ok := syncCtx.Deadline(); ok {
-		_ = str.SetDeadline(dl)
+		hsDL := time.Now().Add(groupSyncHandshakeTimeout)
+		if hsDL.Before(dl) {
+			_ = str.SetDeadline(hsDL)
+		} else {
+			_ = str.SetDeadline(dl)
+		}
 	}
 
 	// Send magic + group ID.
@@ -158,7 +424,7 @@ func (d *Daemon) SyncGroupWith(ctx context.Context, groupID [32]byte, localAID, 
 		if round > 0 {
 			// Re-open stream for subsequent rounds.
 			str.Close()
-			conn, str, _, err = d.openPooled(syncCtx, localAID, peerAID, er, false, false, conn, open)
+			conn, str, _, err = d.openPooled(syncCtx, localAID, peerAID, er, nr, false, conn, open)
 			if err != nil {
 				syncErr = fmt.Errorf("group sync: open continuation stream: %w", err)
 				break
@@ -174,7 +440,16 @@ func (d *Daemon) SyncGroupWith(ctx context.Context, groupID [32]byte, localAID, 
 			}
 		}
 
-		stats, serr := runGroupSync(store, str, str)
+		var onPeerHave func()
+		if round == 0 {
+			if dl, ok := syncCtx.Deadline(); ok {
+				curStr := str
+				onPeerHave = func() {
+					_ = curStr.SetDeadline(dl)
+				}
+			}
+		}
+		stats, serr := runGroupSyncExt(store, str, str, onPeerHave)
 		if serr != nil {
 			str.Close()
 			var hsErr *errGroupSyncHandshake
@@ -229,6 +504,10 @@ type groupSyncStats struct {
 
 // runGroupSync executes one Have/Want/Give round over r/w.
 func runGroupSync(store *group.Store, r io.Reader, w io.Writer) (groupSyncStats, error) {
+	return runGroupSyncExt(store, r, w, nil)
+}
+
+func runGroupSyncExt(store *group.Store, r io.Reader, w io.Writer, onPeerHave func()) (groupSyncStats, error) {
 	var zero groupSyncStats
 	heads := store.Heads()
 	localHave := uint64(store.EntryCount())
@@ -248,6 +527,9 @@ func runGroupSync(store *group.Store, r io.Reader, w io.Writer) (groupSyncStats,
 	}
 	if ft != protocol.FrameTypeGroupHave {
 		return zero, fmt.Errorf("group sync: expected Have frame, got 0x%02x", ft)
+	}
+	if onPeerHave != nil {
+		onPeerHave()
 	}
 	out := groupSyncStats{PeerHave: peerHave.EntryCount, LocalHave: localHave}
 
@@ -489,7 +771,7 @@ func (d *Daemon) notifyGroupNewEntries(localAID, peerAID a2al.Address, groupID [
 	// only entries localAID did not write itself.
 	before := s.UnreadCountUpTo(localAID, prevMaxSeq)
 	now := s.UnreadCount(localAID)
-	if before == 0 && now > 0 {
+	if before == 0 && now > 0 && d.bus != nil {
 		d.bus.Publish(Event{
 			Type: "group.unread",
 			AID:  localAID,
@@ -513,15 +795,17 @@ func (d *Daemon) notifyGroupNewEntries(localAID, peerAID a2al.Address, groupID [
 		if er.Author == localAID {
 			continue
 		}
-		d.bus.Publish(Event{
-			Type: "group.mentioned",
-			AID:  localAID,
-			Data: map[string]any{
-				"group_id": hex.EncodeToString(groupID[:]),
-				"entry_id": hex.EncodeToString(er.ID[:]),
-				"from":     er.Author.String(),
-			},
-		})
+		if d.bus != nil {
+			d.bus.Publish(Event{
+				Type: "group.mentioned",
+				AID:  localAID,
+				Data: map[string]any{
+					"group_id": hex.EncodeToString(groupID[:]),
+					"entry_id": hex.EncodeToString(er.ID[:]),
+					"from":     er.Author.String(),
+				},
+			})
+		}
 	}
 
 	d.prefetchGroupFiles(localAID, peerAID, s, prevMaxSeq)
@@ -545,7 +829,12 @@ func (d *Daemon) prefetchGroupFiles(localAID, peerAID a2al.Address, s *group.Sto
 		grant, size := parseObjectMeta(er.Body)
 		d.rememberObjectRef(localAID, er.Ref, grant, er.Author, size)
 		d.noteObjectCabinet(localAID, er.Ref, cabinetGroup, gidHex)
-		if size > casPrefetchMax {
+		if casRef, ok := parseObjectCASRef(er.Body); ok && len(casRef.Sources) <= custody.MaxGroupBlobSources {
+			if cs, cerr := d.custodyClientStore(localAID); cerr == nil {
+				_ = cs.UpsertInboundBlobRef(hex.EncodeToString(er.Ref[:]), casRef)
+			}
+		}
+		if d.syncOnly || size > casPrefetchMax {
 			continue
 		}
 		id := er.Ref

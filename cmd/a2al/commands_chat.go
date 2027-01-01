@@ -16,6 +16,10 @@ func cmdChat(c *Client, g globalOpts, args []string) {
 		chatHelp()
 		os.Exit(1)
 	}
+	if subcmdWantHelp(args) {
+		chatHelp()
+		return
+	}
 	sub := args[0]
 	rest := args[1:]
 	switch sub {
@@ -57,6 +61,9 @@ Usage:
   a2al chat mark-read --aid <aid> --peer <aid> [--after-seq <n>]
   a2al chat contacts  --aid <aid>
 
+  chat request accepts either a bare AID or a contact card URI (a2al://<aid>?…).
+  chat send returns status=sent (left this machine) or local (queued here until
+  a path exists — not an error, do not resend).
   chat read: omit --after-seq for the newest page (default 50). --after-seq 0
   starts at the oldest. Page newer with --after-seq <scanned_to>. has_older
   means there is history left of the window: raise --limit only when
@@ -197,6 +204,9 @@ func chatSend(c *Client, g globalOpts, args []string) {
 }
 
 func formatChatSendSummary(res map[string]any) string {
+	if staged, _ := res["staged"].(bool); staged {
+		return fmt.Sprintf("seq: %d  status: %v (staged)", jsonUint(res["seq"]), res["status"])
+	}
 	return fmt.Sprintf("seq: %d  status: %v", jsonUint(res["seq"]), res["status"])
 }
 

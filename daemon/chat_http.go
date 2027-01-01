@@ -98,7 +98,9 @@ type chatPeerBody struct {
 	Path      string `json:"path,omitempty"`
 	ObjectID  string `json:"object_id,omitempty"`
 	Name      string `json:"name,omitempty"`
+	StageBlob string `json:"stage_blob,omitempty"`
 	ScannedTo uint64 `json:"scanned_to,omitempty"`
+	BeforeIdx uint64 `json:"before_idx,omitempty"`
 }
 
 func (d *Daemon) handleChatRequest(w http.ResponseWriter, r *http.Request) {
@@ -137,7 +139,7 @@ func (d *Daemon) handleChatSend(w http.ResponseWriter, r *http.Request) {
 		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	out, err := d.execChatSend(r.Context(), r.PathValue("aid"), body.Peer, body.Text, body.Path, body.ObjectID, body.Name)
+	out, err := d.execChatSendOpts(r.Context(), r.PathValue("aid"), body.Peer, body.Text, body.Path, body.ObjectID, body.Name, body.StageBlob)
 	if err != nil {
 		writeChatErr(w, err)
 		return
@@ -151,9 +153,16 @@ func (d *Daemon) handleChatMarkRead(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (d *Daemon) handleChatPrune(w http.ResponseWriter, r *http.Request) {
+	d.handleChatWrite(w, r, func(ctx aidPeer) (map[string]any, error) {
+		return d.execChatPrune(ctx.aid, ctx.peer, ctx.beforeIdx)
+	})
+}
+
 type aidPeer struct {
 	aid, peer, note string
 	scannedTo       uint64
+	beforeIdx       uint64
 }
 
 func (d *Daemon) handleChatWrite(w http.ResponseWriter, r *http.Request, fn func(aidPeer) (map[string]any, error)) {
@@ -162,7 +171,7 @@ func (d *Daemon) handleChatWrite(w http.ResponseWriter, r *http.Request, fn func
 		writeJSONStatus(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	out, err := fn(aidPeer{aid: r.PathValue("aid"), peer: body.Peer, note: body.Note, scannedTo: body.ScannedTo})
+	out, err := fn(aidPeer{aid: r.PathValue("aid"), peer: body.Peer, note: body.Note, scannedTo: body.ScannedTo, beforeIdx: body.BeforeIdx})
 	if err != nil {
 		writeChatErr(w, err)
 		return
