@@ -27,6 +27,12 @@ export default defineConfig({
       '/health': target,
       '/debug': target,
       '/mcp': target,
+      '/node/': target,
+      '/events': target,
+      '/tunnel': target,
+      '/demo': target,
+      '/fetch': target,
+      '/update': target,
     },
   },
 });

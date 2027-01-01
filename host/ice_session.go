@@ -5,17 +5,10 @@ package host
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
-	"net/http"
-	"net/url"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -76,6 +69,17 @@ type iceSession struct {
 	remoteEOC     chan struct{}
 	remoteEOCOnce sync.Once
 
+	// localEOC is closed exactly once when local candidate gathering finishes
+	// (pion OnCandidate(nil)). Gates completeICESession fast-fail so a slower
+	// local TURN Allocate is not cancelled just because a TURN-less remote
+	// sent "eoc" early.
+	localEOC     chan struct{}
+	localEOCOnce sync.Once
+
+	// sawRemoteRelay records whether any remote CandidateTypeRelay was received
+	// via trickle ICE (even when filtered out by AcceptRemoteRelay=false).
+	sawRemoteRelay atomic.Bool
+
 	// punchSeen is closed exactly once when the first DCUtR frame arrives. The
 	// callee-side deferred-gather window is counted from this moment.
 	punchSeen     chan struct{}
@@ -108,6 +112,17 @@ type iceSession struct {
 func (s *iceSession) remoteGatherDone() bool {
 	select {
 	case <-s.remoteEOC:
+		return true
+	default:
+		return false
+	}
+}
+
+// localGatherDone reports whether local candidate gathering (including TURN
+// Allocate if enabled) has completed.
+func (s *iceSession) localGatherDone() bool {
+	select {
+	case <-s.localEOC:
 		return true
 	default:
 		return false
@@ -219,10 +234,10 @@ func (s *iceSession) isRelayedCandidate() bool {
 // or server-reflexive on both local and remote sides — no prflx hole-punch
 // and no TURN relay was required to establish connectivity.
 //
-// Used by Phase 8 (误分类纠正): if true the remote is admitted to the standard
-// routing bucket (tabAdd + tryLive) rather than the punched zone (AddPunched +
-// tryEphemeral). Note: srflx still traverses NAT; "direct" means no ongoing
-// hole-punch maintenance is needed, not that the path is NAT-free.
+// When true, the remote is admitted to the standard routing bucket
+// (tabAdd + tryLive) rather than the punched zone (AddPunched + tryEphemeral).
+// Note: srflx still traverses NAT; "direct" means no ongoing hole-punch
+// maintenance is needed, not that the path is NAT-free.
 func (s *iceSession) isDirectCandidate() bool {
 	pair, err := s.selectedCandidatePair()
 	if err != nil || pair == nil {
@@ -250,141 +265,10 @@ func (s *iceSession) closeAgent() {
 }
 
 // Close tears down signaling and the ICE agent. Does not close a quic.Transport
-// sitting on ice.Conn; that is closeICETransport. See doc-local/ICE与QUIC关闭原则.md.
+// sitting on ice.Conn; use closeICETransport for that.
 func (s *iceSession) Close() {
 	s.CloseSignaling()
 	s.closeAgent()
-}
-
-// mergeICEURLs builds a deduplicated list of STUN/TURN URIs from local config.
-// Falls back to a public STUN server when no URIs are configured.
-//
-// Note: er.Turns (callee's TURN server hints from the DHT record) are intentionally
-// NOT included. The caller has no credentials for callee's TURN server; callee-pays
-// relay candidates arrive via trickle ICE as remote candidates, not as local server URIs.
-func (h *Host) mergeICEURLs(ctx context.Context) []*stun.URI {
-	seen := make(map[string]struct{})
-	var out []*stun.URI
-
-	addURI := func(u *stun.URI) {
-		key := u.String()
-		if _, ok := seen[key]; ok {
-			return
-		}
-		seen[key] = struct{}{}
-		out = append(out, u)
-	}
-	addRaw := func(s string) {
-		if s == "" {
-			return
-		}
-		u, err := stun.ParseURI(s)
-		if err != nil {
-			return
-		}
-		addURI(u)
-	}
-
-	for _, s := range h.cfg.ICESTUNURLs {
-		addRaw(s)
-	}
-	// Legacy embedded-credential TURN URLs (ICETURNURLs).
-	for _, s := range h.cfg.ICETURNURLs {
-		addRaw(s)
-	}
-	// Structured TURN servers with HMAC / REST API credential support.
-	for _, ts := range h.cfg.TURNServers {
-		u, err := resolveTURNURI(ctx, ts)
-		if err != nil {
-			h.log.Warn("TURN credential resolution failed, skipping server",
-				"url", ts.URL, "err", err)
-			continue
-		}
-		addURI(u)
-	}
-	if len(out) == 0 {
-		// Derive STUN candidates from known-reachable signal hubs (requires coturn
-		// co-located on the hub server at port 3478; harmless if not deployed yet).
-		for _, signalURL := range h.effectiveICESignalURLs() {
-			u, err := url.Parse(signalURL)
-			if err == nil && u.Hostname() != "" {
-				addRaw("stun:" + u.Hostname() + ":3478")
-			}
-		}
-		// Public fallback, queried in parallel with hub-derived candidates.
-		addRaw("stun:stun.l.google.com:19302")
-		addRaw("stun:stun.cloudflare.com:3478")
-	}
-	return out
-}
-
-// resolveTURNURI returns a *stun.URI with credentials populated for the given TURNServer.
-// For HMAC, credentials are generated locally. For REST API, the credential endpoint
-// is called with the configured Authorization header.
-func resolveTURNURI(ctx context.Context, ts TURNServer) (*stun.URI, error) {
-	u, err := stun.ParseURI(ts.URL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid TURN URL %q: %w", ts.URL, err)
-	}
-	switch ts.CredentialType {
-	case TURNCredentialStatic:
-		u.Username = ts.Username
-		u.Password = ts.Credential
-	case TURNCredentialHMAC:
-		// coturn use-auth-secret: username = unix_expiry:base_user, password = base64(HMAC-SHA1(secret, username)).
-		exp := time.Now().Add(time.Hour).Unix()
-		username := strconv.FormatInt(exp, 10) + ":" + ts.Username
-		mac := hmac.New(sha1.New, []byte(ts.Credential))
-		mac.Write([]byte(username))
-		u.Username = username
-		u.Password = base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	case TURNCredentialRESTAPI:
-		user, pass, err := fetchTURNRESTCredentials(ctx, ts.CredentialURL, ts.Credential)
-		if err != nil {
-			return nil, fmt.Errorf("REST API credential fetch for %q: %w", ts.URL, err)
-		}
-		u.Username = user
-		u.Password = pass
-	default:
-		return nil, fmt.Errorf("unsupported TURN credential type %d for %q", ts.CredentialType, ts.URL)
-	}
-	return u, nil
-}
-
-// fetchTURNRESTCredentials calls a REST endpoint to retrieve short-lived TURN credentials.
-// auth is placed verbatim in the Authorization header (e.g. "Basic base64(sid:token)").
-// The JSON response must contain "username" and "password" (or "credential") fields.
-func fetchTURNRESTCredentials(ctx context.Context, apiURL, auth string) (username, password string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, nil)
-	if err != nil {
-		return "", "", err
-	}
-	if auth != "" {
-		req.Header.Set("Authorization", auth)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return "", "", fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	var body struct {
-		Username   string `json:"username"`
-		Password   string `json:"password"`
-		Credential string `json:"credential"` // Twilio / some providers use "credential"
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&body); err != nil {
-		return "", "", fmt.Errorf("decode response: %w", err)
-	}
-	if body.Password == "" {
-		body.Password = body.Credential
-	}
-	if body.Username == "" || body.Password == "" {
-		return "", "", errors.New("response missing username or password")
-	}
-	return body.Username, body.Password, nil
 }
 
 // hintToRemoteCandidate converts a peerICECache hint into a pion/ice remote
@@ -418,7 +302,7 @@ func candidateFromAddrType(ip string, port int, typ ice.CandidateType) (ice.Cand
 	}
 }
 
-func newICEAgent(urls []*stun.URI, hostOnly, disableRelay bool, networkTypes []ice.NetworkType, cnet *candidateNet) (*ice.Agent, error) {
+func newICEAgent(urls []*stun.URI, hostOnly, useLocalTURN bool, networkTypes []ice.NetworkType, cnet *candidateNet) (*ice.Agent, error) {
 	cfg := &ice.AgentConfig{
 		Urls:             urls,
 		NetworkTypes:     networkTypes,
@@ -429,14 +313,17 @@ func newICEAgent(urls []*stun.URI, hostOnly, disableRelay bool, networkTypes []i
 		cfg.CandidateTypes = []ice.CandidateType{ice.CandidateTypeHost}
 		cfg.Urls = nil
 	} else {
-		hasTURN := false
-		for _, u := range urls {
-			if u.Scheme == stun.SchemeTypeTURN || u.Scheme == stun.SchemeTypeTURNS {
-				hasTURN = true
-				break
+		if !useLocalTURN && len(urls) > 0 {
+			filtered := make([]*stun.URI, 0, len(urls))
+			for _, u := range urls {
+				if u != nil && !isTURNScheme(u.Scheme) {
+					filtered = append(filtered, u)
+				}
 			}
+			cfg.Urls = filtered
 		}
-		if hasTURN && !disableRelay {
+		hasTURN := hasTURNURLs(cfg.Urls)
+		if hasTURN && useLocalTURN {
 			cfg.CandidateTypes = []ice.CandidateType{
 				ice.CandidateTypeHost,
 				ice.CandidateTypeServerReflexive,
@@ -472,14 +359,15 @@ func (s *iceSession) ensureGathered() error {
 	return s.gatherErr
 }
 
-func startICESession(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly, disableRelay bool, networkTypes []ice.NetworkType, hintRemotes []iceHint) (*iceSession, [2]string, error) {
-	return startICESessionOpts(ctx, wsURL, urls, controlling, hostOnly, disableRelay, networkTypes, hintRemotes, false)
+func startICESession(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly bool, relayPolicy iceRelayPolicy, networkTypes []ice.NetworkType, hintRemotes []iceHint) (*iceSession, [2]string, error) {
+	return startICESessionOpts(ctx, wsURL, urls, controlling, hostOnly, relayPolicy, networkTypes, hintRemotes, false, nil)
 }
 
-func startICESessionOpts(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly, disableRelay bool, networkTypes []ice.NetworkType, hintRemotes []iceHint, deferGather bool) (*iceSession, [2]string, error) {
+func startICESessionOpts(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly bool, relayPolicy iceRelayPolicy, networkTypes []ice.NetworkType, hintRemotes []iceHint, deferGather bool, netFactory func() (*candidateNet, error)) (*iceSession, [2]string, error) {
 	sess := &iceSession{
 		punchCh:   make(chan signaling.Frame, 8),
 		remoteEOC: make(chan struct{}),
+		localEOC:  make(chan struct{}),
 		punchSeen: make(chan struct{}),
 	}
 	ok := false
@@ -501,12 +389,17 @@ func startICESessionOpts(ctx context.Context, wsURL string, urls []*stun.URI, co
 	// slog.Debug("ice agent urls", "controlling", controlling, "count", len(urls), "urls", fmt.Sprintf("%v", urls))
 
 	// --- 2. ICE agent ---
-	cnet, err := newCandidateNet()
+	var cnet *candidateNet
+	if netFactory != nil {
+		cnet, err = netFactory()
+	} else {
+		cnet, err = newCandidateNet()
+	}
 	if err != nil {
 		return nil, [2]string{}, err
 	}
 	sess.cnet = cnet
-	agent, err := newICEAgent(urls, hostOnly, disableRelay, networkTypes, cnet)
+	agent, err := newICEAgent(urls, hostOnly, relayPolicy.UseLocalTURN, networkTypes, cnet)
 	if err != nil {
 		return nil, [2]string{}, err
 	}
@@ -530,7 +423,8 @@ func startICESessionOpts(ctx context.Context, wsURL string, urls []*stun.URI, co
 	// --- 3. Trickle: send local candidates as they are gathered ---
 	if err := agent.OnCandidate(func(c ice.Candidate) {
 		if c == nil {
-			// Gathering complete – notify remote (informational).
+			// Gathering complete – record local EOC before notifying remote.
+			sess.localEOCOnce.Do(func() { close(sess.localEOC) })
 			_ = sess.writeFrame(ctx, signaling.Frame{T: "eoc"})
 			return
 		}
@@ -581,6 +475,12 @@ func startICESessionOpts(ctx context.Context, wsURL string, urls []*stun.URI, co
 				cand, err := ice.UnmarshalCandidate(fr.C)
 				if err != nil {
 					continue // best-effort; don't tear down the session
+				}
+				if cand.Type() == ice.CandidateTypeRelay {
+					sess.sawRemoteRelay.Store(true)
+					if !relayPolicy.AcceptRemoteRelay {
+						continue
+					}
 				}
 				// slog.Debug("ice remote cand", "controlling", controlling, "type", cand.Type(), "addr", cand.Address(), "port", cand.Port())
 				_ = agent.AddRemoteCandidate(cand)
@@ -677,7 +577,7 @@ const checklistPollInterval = 1500 * time.Millisecond
 // waits for "eoc" first. This grace period covers older peers that never send
 // "eoc" and the rare case of a dropped eoc frame, so a missing signal cannot
 // reintroduce the original long idle wait.
-const eocFallbackGrace = 5 * time.Second
+const eocFallbackGrace = 8 * time.Second
 
 // errChecklistExhausted is returned by completeICESession when every gathered
 // candidate pair has definitively failed connectivity checks before ctx
@@ -857,9 +757,9 @@ func (s *iceSession) salvageableRemoteCandidates() []ice.Candidate {
 // either the remote has confirmed it is done trickling candidates ("eoc") or
 // eocFallbackGrace has elapsed without that confirmation, this returns
 // errChecklistExhausted immediately instead of blocking until ctx expires —
-// avoiding the idle wait observed when a symmetric-NAT peer's srflx candidates
-// never had a working pair to begin with (single-pair checklists fail in
-// ~1.4s, then previously sat idle for the remaining ~28s of a 30s budget).
+// avoiding a long idle wait when a symmetric-NAT peer's srflx candidates
+// have no viable pair (single-pair checklists fail in ~1.4s rather than
+// waiting out the full 30s budget).
 // Gating on "eoc" avoids mistaking a remote that is still gathering (slow STUN
 // round trip, high-latency trickle) for one that has definitively failed.
 func completeICESession(ctx context.Context, sess *iceSession, controlling bool, remoteCred [2]string) error {
@@ -883,13 +783,14 @@ func completeICESession(ctx context.Context, sess *iceSession, controlling bool,
 				if sess.agentClosed.Load() {
 					return
 				}
-				if sess.shouldDeferICEFastFail(time.Since(start), sess.remoteGatherDone()) {
+				elapsed := time.Since(start)
+				if sess.shouldDeferICEFastFail(elapsed, sess.remoteGatherDone()) {
 					continue
 				}
 				if !sess.checklistExhausted() {
 					continue
 				}
-				if sess.remoteGatherDone() || time.Since(start) > eocFallbackGrace {
+				if (sess.localGatherDone() && sess.remoteGatherDone()) || elapsed > eocFallbackGrace {
 					dialCancel()
 					return
 				}
@@ -915,8 +816,8 @@ func completeICESession(ctx context.Context, sess *iceSession, controlling bool,
 // runICESession is a convenience wrapper around startICESession +
 // completeICESession. Used by callers that do not race ICE against DCUtR punch
 // and by existing tests.
-func runICESession(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly, disableRelay bool, networkTypes []ice.NetworkType, hintRemotes []iceHint) (*iceSession, error) {
-	sess, remoteCred, err := startICESession(ctx, wsURL, urls, controlling, hostOnly, disableRelay, networkTypes, hintRemotes)
+func runICESession(ctx context.Context, wsURL string, urls []*stun.URI, controlling, hostOnly bool, relayPolicy iceRelayPolicy, networkTypes []ice.NetworkType, hintRemotes []iceHint) (*iceSession, error) {
+	sess, remoteCred, err := startICESession(ctx, wsURL, urls, controlling, hostOnly, relayPolicy, networkTypes, hintRemotes)
 	if err != nil {
 		return nil, err
 	}

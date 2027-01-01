@@ -478,13 +478,14 @@ func (c *acpClient) replyAgent(env acpEnvelope) {
 }
 
 func (d *Daemon) wakeMCPHTTP() []any {
-	if d == nil || d.cfg == nil || d.cfg.APIAddr == "" {
+	addr := d.effectiveAPIAddr()
+	if addr == "" {
 		return nil
 	}
 	return []any{map[string]any{
 		"type":    "http",
 		"name":    "a2al",
-		"url":     "http://" + d.cfg.APIAddr + "/mcp/",
+		"url":     "http://" + addr + "/mcp/",
 		"headers": []any{},
 	}}
 }

@@ -15,13 +15,13 @@ import (
 	"github.com/pion/transport/v3/stdnet"
 )
 
-// Unselected candidate pruning (RFC 8445 §8.3). pion v3 keeps every gathered
+// Unselected candidate pruning (RFC 8445 section 8.3). pion v3 keeps every gathered
 // candidate socket until Agent.Close. Once the selected pair has been stable
 // for icePruneGrace, sockets that cannot carry it are closed.
 //
 // Rule: when in doubt, keep. Only host and srflx selections are pruned; relay,
 // unknown types, or no matching socket skip pruning entirely. Sockets left open
-// are still closed by Agent.Close. See doc-local/ICE与QUIC关闭原则.md.
+// are still closed by Agent.Close.
 const (
 	// icePruneGrace is measured from the last selected-pair change. pion
 	// nominates once; this covers in-flight nomination retransmits (RFC: 3 s).
@@ -40,7 +40,7 @@ var (
 // candidateNet records UDP sockets pion binds via ListenUDP (host and srflx
 // candidates). Relay sockets (ListenPacket) and Dial* sockets are not recorded.
 type candidateNet struct {
-	*stdnet.Net
+	transport.Net
 	mu    sync.Mutex
 	conns []transport.UDPConn
 }
@@ -50,7 +50,11 @@ func newCandidateNet() (*candidateNet, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &candidateNet{Net: n}, nil
+	return newCandidateNetWith(n), nil
+}
+
+func newCandidateNetWith(base transport.Net) *candidateNet {
+	return &candidateNet{Net: base}
 }
 
 func (n *candidateNet) ListenUDP(network string, laddr *net.UDPAddr) (transport.UDPConn, error) {

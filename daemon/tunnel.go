@@ -305,10 +305,10 @@ func (d *Daemon) execTunnelOpen(ctx context.Context, remoteAidStr string, req tu
 		}
 	}
 
-	nr := resolveNoRelay(req.DisableRelay, d.cfg.DisableRelay)
+	nr := resolveNoRelay(req.DisableRelay, d.disableRelayDefault())
 	qc, isRelayed, err := d.connPool.acquire(ctx, local, remote, er, nr, true)
 	if err != nil {
-		if errors.Is(err, host.ErrRelayRequired) {
+		if errors.Is(err, host.ErrRelayRequired) || errors.Is(err, host.ErrRelayQuotaExceeded) {
 			return nil, false, err
 		}
 		return nil, false, errConnectQUIC

@@ -28,7 +28,8 @@ import (
 const noAgentRetries = 2
 
 // noAgentRetryDelay is the pause between noagent retry attempts.
-const noAgentRetryDelay = 3 * time.Second
+// Package var so fast unit tests can lower it without waiting 6 s.
+var noAgentRetryDelay = 3 * time.Second
 
 // iceHubTimeout caps the time spent on a single ICE signal hub when racing
 // multiple hubs in parallel. 30 s is enough for successful ICE negotiation
@@ -53,8 +54,8 @@ const punchHeadStartAbsMax = 1500 * time.Millisecond
 //
 //	shared socket ∧ this session runs punch ∧ non-public bind ∧ no active UPnP.
 //
-// Intentionally does not exempt HasTrustedV4 so false-FullCone / multi-tier
-// CGNAT nodes with partial consensus are also shielded from ephemeral STUN bursts.
+// Does not exempt HasTrustedV4 so multi-tier CGNAT nodes with partial consensus
+// are also shielded from ephemeral STUN bursts.
 func (h *Host) shouldDeferICEGather(willPunch bool) bool {
 	if !willPunch || h.stunProber == nil {
 		return false
@@ -112,9 +113,8 @@ func waitPunchHeadStart(ctx context.Context, sess *iceSession, deferICE bool, fi
 }
 
 // closeUnusedICEAfterJoin runs when punch wins and ICE is unused.
-// Close the ICE session immediately (unblocks Dial/Accept via loop.Done);
-// drain leftover QUIC concurrently. Do not wait for pathEnd. Winner QUIC is
-// already returned. See doc-local/ICE与QUIC关闭原则.md.
+// Closes the ICE session immediately (unblocking Dial/Accept) and drains
+// leftover QUIC connections concurrently without waiting for pathEnd.
 func closeUnusedICEAfterJoin(sess *iceSession, drain func()) {
 	go sess.Close()
 	go drain()
@@ -133,8 +133,8 @@ func dropLoserQUIC(qc quic.Connection, teardown func()) {
 }
 
 // hasTURNURLs reports whether the given STUN/TURN URL list contains at least
-// one TURN or TURNS entry. Used to determine whether ErrRelayRequired should
-// be returned when relay is disabled and direct connectivity fails.
+// one TURN or TURNS entry, determining whether ErrRelayRequired is returned
+// when relay is disabled and direct connectivity fails.
 func hasTURNURLs(urls []*stun.URI) bool {
 	for _, u := range urls {
 		if u.Scheme == stun.SchemeTypeTURN || u.Scheme == stun.SchemeTypeTURNS {
@@ -187,7 +187,7 @@ func (h *Host) salvageICESession(remote a2al.Address, sess *iceSession) {
 // to the returned quic.Connection via a background goroutine that cleans them
 // up when the connection closes. The caller must NOT close these resources
 // separately.
-func (h *Host) connectViaICESignal(ctx context.Context, localCert tls.Certificate, localAgent, expectRemote a2al.Address, er *protocol.EndpointRecord, disableRelay bool, hostKey string) (quic.Connection, bool, error) {
+func (h *Host) connectViaICESignal(ctx context.Context, localCert tls.Certificate, localAgent, expectRemote a2al.Address, er *protocol.EndpointRecord, opts DialOptions, hostKey string) (quic.Connection, bool, error) {
 	signalURLs := er.Signals
 	if len(signalURLs) == 0 && er.Signal != "" {
 		signalURLs = []string{er.Signal}
@@ -197,10 +197,14 @@ func (h *Host) connectViaICESignal(ctx context.Context, localCert tls.Certificat
 	}
 
 	room := signaling.RoomID(localAgent.String(), expectRemote.String())
-	iceURLs := h.mergeICEURLs(ctx)
+	relayPolicy := iceRelayPolicy{
+		UseLocalTURN:      !opts.DisableRelay,
+		AcceptRemoteRelay: !opts.DisableRelay,
+	}
+	iceURLs, quotaErr, nonQuotaErr := h.mergeICEURLs(ctx, relayPolicy.UseLocalTURN)
 
 	if len(signalURLs) == 1 {
-		conn, relayed, win, err := h.tryICEViaHub(ctx, localCert, localAgent, expectRemote, signalURLs[0], room, iceURLs, disableRelay)
+		conn, relayed, win, err := h.tryICEViaHub(ctx, localCert, localAgent, expectRemote, signalURLs[0], room, iceURLs, relayPolicy, quotaErr, nonQuotaErr, opts.SkipNoAgentRetry)
 		if err == nil && win != nil {
 			if hostKey != "" {
 				win.sess.CloseSignaling()
@@ -229,12 +233,12 @@ func (h *Host) connectViaICESignal(ctx context.Context, localCert tls.Certificat
 		go func() {
 			hubCtx, hubCancel := context.WithTimeout(raceCtx, iceHubTimeout)
 			defer hubCancel()
-			conn, relayed, win, err := h.tryICEViaHub(hubCtx, localCert, localAgent, expectRemote, hub, room, iceURLs, disableRelay)
+			conn, relayed, win, err := h.tryICEViaHub(hubCtx, localCert, localAgent, expectRemote, hub, room, iceURLs, relayPolicy, quotaErr, nonQuotaErr, opts.SkipNoAgentRetry)
 			ch <- res{conn, relayed, win, err}
 		}()
 	}
 
-	var lastErr error
+	var errs []error
 	for received := 0; received < len(signalURLs); received++ {
 		r := <-ch
 		if r.err == nil {
@@ -262,16 +266,16 @@ func (h *Host) connectViaICESignal(ctx context.Context, localCert tls.Certificat
 			}
 			return r.conn, r.isRelayed, nil
 		}
-		lastErr = r.err
+		errs = append(errs, r.err)
 	}
-	return nil, false, lastErr
+	return nil, false, errors.Join(errs...)
 }
 
 // tryICEViaHub attempts an ICE → QUIC handshake through one signal hub.
 // ICE connectivity checks race against a DCUtR punch attempt on the same
 // WebSocket; the first QUIC connection to be established wins.
 // noAgentRetries are applied when the hub reports the callee is not registered.
-func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, localAgent, expectRemote a2al.Address, signalBase, room string, iceURLs []*stun.URI, disableRelay bool) (quic.Connection, bool, *iceTransportWin, error) {
+func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, localAgent, expectRemote a2al.Address, signalBase, room string, iceURLs []*stun.URI, relayPolicy iceRelayPolicy, quotaErr, nonQuotaErr error, skipNoAgentRetry bool) (quic.Connection, bool, *iceTransportWin, error) {
 	wsURL, err := signaling.AppendRoomToICEURL(signalBase, room)
 	if err != nil {
 		return nil, false, nil, fmt.Errorf("a2al/host: ice signal url: %w", err)
@@ -289,12 +293,19 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 	deferICE := h.shouldDeferICEGather(expectRemote != (a2al.Address{}))
 
 	// Retry loop for noagent (callee momentarily reconnecting).
+	// Background auto-sync dials pass skipNoAgentRetry=true to avoid burning
+	// multiple hubs × 3 rounds on a sleeping peer when an outer backoff handles
+	// subsequent probes.
+	maxRetries := noAgentRetries
+	if skipNoAgentRetry {
+		maxRetries = 0
+	}
 	var (
 		sess       *iceSession
 		remoteCred [2]string
 	)
-	for attempt := 0; attempt <= noAgentRetries; attempt++ {
-		h.log.Debug("ice dial attempt", "local_aid", localAgent.String(), "remote_aid", expectRemote.String(), "hub", signalBase, "attempt", attempt+1, "max_attempts", noAgentRetries+1)
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		h.log.Debug("ice dial attempt", "local_aid", localAgent.String(), "remote_aid", expectRemote.String(), "hub", signalBase, "attempt", attempt+1, "max_attempts", maxRetries+1)
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -302,7 +313,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 			case <-time.After(noAgentRetryDelay):
 			}
 		}
-		sess, remoteCred, err = startICESessionOpts(ctx, wsURL, iceURLs, true, false, disableRelay, h.cfg.ICENetworkTypes, hints, deferICE)
+		sess, remoteCred, err = startICESessionOpts(ctx, wsURL, iceURLs, true, false, relayPolicy, h.cfg.ICENetworkTypes, hints, deferICE, h.iceNetFactory)
 		if !errors.Is(err, ErrNoAgent) {
 			break
 		}
@@ -310,7 +321,9 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 			sess.Close()
 			sess = nil
 		}
-		h.log.Debug("ice dial retry on noagent", "local_aid", localAgent.String(), "remote_aid", expectRemote.String(), "hub", signalBase, "attempt", attempt+1)
+		if attempt < maxRetries {
+			h.log.Debug("ice dial retry on noagent", "local_aid", localAgent.String(), "remote_aid", expectRemote.String(), "hub", signalBase, "attempt", attempt+1)
+		}
 	}
 	if err != nil {
 		h.log.Warn("ice session start failed", "local_aid", localAgent.String(), "remote_aid", expectRemote.String(), "hub", signalBase, "err", err)
@@ -343,7 +356,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 	defer raceCancel()
 
 	// ch capacity: 1 ICE conn + 1 ICE pathEnd + N punch conn + 1 punch pathEnd.
-	// Punch may forward more than 2 connections (full phase-2 budget); buffered
+	// Punch may forward more than 2 connections (full fire-round budget); buffered
 	// at 5 as a reasonable bound — punch goroutine forwards continuously while
 	// the race loop drains ch, so momentary overflow is the only risk.
 	ch := make(chan connResult, 5)
@@ -402,7 +415,7 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 	}()
 
 	// Punch goroutine: DCUtR synchronized hole-punch, runs concurrently with ICE.
-	// Forwards all established connections from punchDial for the full phase-2
+	// Forwards all established connections from punchDial for the full fire-round
 	// budget, giving onConn maximum fallback candidates.
 	go func() {
 		punchOutCh := make(chan punchWin, 2)
@@ -447,8 +460,12 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 		h.salvageICESession(expectRemote, sess)
 		h.log.Warn("ice+punch both failed", "local_aid", localAgent.String(), "remote_aid", expectRemote.String(), "hub", signalBase, "errs", errs)
 		joined := errors.Join(errs...)
-		if disableRelay && hasTURNURLs(iceURLs) {
-			return nil, false, nil, fmt.Errorf("%w: %w", ErrRelayRequired, joined)
+		if !relayPolicy.UseLocalTURN && !relayPolicy.AcceptRemoteRelay {
+			if h.hasConfiguredTURN() || sess.sawRemoteRelay.Load() {
+				return nil, false, nil, fmt.Errorf("%w: %w", ErrRelayRequired, joined)
+			}
+		} else if !hasTURNURLs(iceURLs) && quotaErr != nil && nonQuotaErr == nil {
+			return nil, false, nil, fmt.Errorf("%w: %w", quotaErr, joined)
 		}
 		return nil, false, nil, joined
 	}
@@ -513,34 +530,33 @@ func (h *Host) tryICEViaHub(ctx context.Context, localCert tls.Certificate, loca
 //
 // onConn, when non-nil, is called for each established QUIC connection and
 // acts as the winner selector: the first connection for which onConn returns
-// nil is returned to the caller; the others are closed. This is used by Mode A
-// to race the control stream across ICE and punch connections, resolving the
-// race where both complete nearly simultaneously and each side independently
-// picks a different "winner" (see ICE打洞排障记录-2026-05.md, Bug A). When
-// nil, the first established QUIC connection wins without verification (Mode B).
+// nil is returned to the caller; the others are closed. Mode A uses this to
+// race the control stream across ICE and punch connections when both complete
+// nearly simultaneously so both sides agree on one winner. When nil, the first
+// established QUIC connection wins without verification (Mode B).
 //
 // isDirect is true when the selected ICE candidate pair is host/srflx on both
-// local and remote sides — no prflx hole-punch or TURN relay was required.
-// This is the Phase 8 reclassification trigger: the peer is admitted to the
-// standard routing bucket (tabAdd) rather than the punched zone. Note that
-// srflx still involves NAT; "direct" here means "no ongoing punch maintenance
-// required", not "NAT-free". DCUtR punch paths always yield isDirect=false.
+// local and remote sides (no prflx hole-punch or TURN relay required). When
+// true, the peer is admitted to the standard routing bucket (tabAdd) rather
+// than the punched zone. Note that srflx still involves NAT; "direct" here
+// means no ongoing punch maintenance is required, not NAT-free. DCUtR punch
+// paths always yield isDirect=false.
 //
 // The caller must invoke teardown when the connection is no longer needed.
 //
-// expectRemote, when non-zero, is used to look up cached ICE hints for the
-// peer and to record the session outcome into peerICECache. Pass a zero value
-// (e.g. for DHT Mode B callers that use NodeID-keyed routing) to skip caching.
-func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certificate, qcfg *quic.Config, expectRemote a2al.Address, onConn func(context.Context, quic.Connection) error, disableRelay bool) (qc quic.Connection, peerUDP *net.UDPAddr, isDirect bool, isRelayed bool, teardown func(), err error) {
+// expectRemote, when non-zero, selects cached ICE hints for the peer and
+// records the session outcome into peerICECache. Pass a zero value (e.g. for
+// DHT Mode B callers with NodeID-keyed routing) to skip caching.
+func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certificate, qcfg *quic.Config, expectRemote a2al.Address, onConn func(context.Context, quic.Connection) error, relayPolicy iceRelayPolicy) (qc quic.Connection, peerUDP *net.UDPAddr, isDirect bool, isRelayed bool, teardown func(), err error) {
 	zeroAddr := a2al.Address{}
 	var hints []iceHint
 	if expectRemote != zeroAddr {
 		hints = h.iceCache.Hints(expectRemote)
 	}
-	iceURLs := h.mergeICEURLs(ctx)
+	iceURLs, _, _ := h.mergeICEURLs(ctx, relayPolicy.UseLocalTURN)
 	deferICE := h.shouldDeferICEGather(expectRemote != zeroAddr)
 
-	sess, remoteCred, err := startICESessionOpts(ctx, wsURL, iceURLs, false, false, disableRelay, h.cfg.ICENetworkTypes, hints, deferICE)
+	sess, remoteCred, err := startICESessionOpts(ctx, wsURL, iceURLs, false, false, relayPolicy, h.cfg.ICENetworkTypes, hints, deferICE, h.iceNetFactory)
 	if err != nil {
 		return nil, nil, false, false, nil, err
 	}
@@ -560,6 +576,7 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 		peerUDP   *net.UDPAddr
 		isDirect  bool
 		isRelayed bool
+		fromICE   bool
 		teardown  func()
 		pathEnd   bool // sentinel: goroutine finished
 		err       error
@@ -571,7 +588,7 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 	defer raceCancel()
 
 	// ch capacity: 1 ICE conn + 1 ICE pathEnd + N punch conn + 1 punch pathEnd.
-	// Punch may forward more than 2 connections (full phase-2 budget); buffered
+	// Punch may forward more than 2 connections (full fire-round budget); buffered
 	// at 5 as a reasonable bound — punch goroutine forwards continuously while
 	// the race loop drains ch, so momentary overflow is the only risk.
 	ch := make(chan connResult, 5)
@@ -644,6 +661,7 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 			peerUDP:   ra,
 			isDirect:  direct,
 			isRelayed: sess.isRelayedCandidate(),
+			fromICE:   true,
 			teardown:  func() { closeICETransport(tr, sess); sess.CloseSignaling() },
 			tr:        tr,
 			ln:        keptLn,
@@ -653,7 +671,7 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 
 	// Punch goroutine: DCUtR callee side (controlled=false).
 	// Requires a known expectRemote for TLS verification; skip when zero.
-	// Forwards all established connections for the full phase-2 budget.
+	// Forwards all established connections for the full fire-round budget.
 	// Teardown for each punchWin is a no-op; unused ICE is closed immediately
 	// when punch wins (closeUnusedICEAfterJoin).
 	go func() {
@@ -663,7 +681,16 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 			return
 		}
 		punchOutCh := make(chan punchWin, 2)
-		punchErr := h.punchDial(raceCtx, sess, false, cert, expectRemote, qcfg, punchOutCh, markRound1Fired)
+		var punchOpts *punchDialOptions
+		if onConn == nil && expectRemote != zeroAddr && h.punchPool != nil {
+			expectNID := a2al.NodeIDFromAddress(expectRemote)
+			punchOpts = &punchDialOptions{
+				onStray: func(w punchWin) {
+					h.punchPool.addConnWithTeardown(expectNID, w.qc, w.teardown)
+				},
+			}
+		}
+		punchErr := h.punchDialWithOptions(raceCtx, sess, false, cert, expectRemote, qcfg, punchOutCh, markRound1Fired, punchOpts)
 		if punchErr != nil {
 			ch <- connResult{pathEnd: true, err: punchErr}
 			return
@@ -692,6 +719,24 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 
 	if onConn == nil {
 		// Mode B (DHT): first established QUIC connection wins, no stream check.
+		// Extra Mode B punch connections are handed to DHTpunchPool for
+		// deterministic EKM tie-break + bounded drain instead of immediate
+		// dropLoserQUIC mutual kill. Unused ICE connections when punch wins are
+		// still dropped because closeUnusedICEAfterJoin closes sess immediately.
+		drainModeB := func(rem int, winFromICE bool) {
+			for rem > 0 {
+				r2 := <-ch
+				if r2.pathEnd {
+					rem--
+					continue
+				}
+				if (!winFromICE && r2.fromICE) || expectRemote == zeroAddr || h.punchPool == nil || r2.qc == nil {
+					dropLoserQUIC(r2.qc, r2.teardown)
+					continue
+				}
+				h.punchPool.addConnWithTeardown(a2al.NodeIDFromAddress(expectRemote), r2.qc, r2.teardown)
+			}
+		}
 		pathsDone := 0
 		var errs []error
 		for pathsDone < 2 {
@@ -706,10 +751,10 @@ func (h *Host) acceptICEToQUIC(ctx context.Context, wsURL string, cert tls.Certi
 			raceCancel()
 			sessOwned = false
 			rem := 2 - pathsDone
-			if r.tr == nil {
-				closeUnusedICEAfterJoin(sess, func() { drainCh(rem) })
+			if !r.fromICE {
+				closeUnusedICEAfterJoin(sess, func() { drainModeB(rem, false) })
 			} else {
-				go drainCh(rem)
+				go drainModeB(rem, true)
 			}
 			return r.qc, r.peerUDP, r.isDirect, r.isRelayed, r.teardown, nil
 		}
@@ -877,7 +922,7 @@ func (h *Host) AcceptICEViaSignal(ctx context.Context, localAgent, expectRemote 
 		return nil
 	}
 
-	qc, _, _, isRelayed, teardown, err := h.acceptICEToQUIC(ctx, wsURL, ag.cert, defaultQUICConfig(), expectRemote, onConn, false)
+	qc, _, _, isRelayed, teardown, err := h.acceptICEToQUIC(ctx, wsURL, ag.cert, defaultQUICConfig(), expectRemote, onConn, h.inboundRelayPolicy())
 	if err != nil {
 		return nil, err
 	}
@@ -912,8 +957,8 @@ func (h *Host) AcceptICEViaSignal(ctx context.Context, localAgent, expectRemote 
 
 // modeBQUICConfig returns the QUIC configuration for Mode B (DHT control-plane)
 // connections. Key differences from the default (Mode A) config:
-//   - KeepAlivePeriod 20s: maintains NAT mappings (strategy §7: ≤25s required)
-//   - MaxIdleTimeout 5min: "仅路由途中偶遇 idle timeout 自然断开" (§7 table)
+//   - KeepAlivePeriod 20s: maintains NAT mappings (<=25s interval)
+//   - MaxIdleTimeout 5min: lets transient routing-only peers disconnect naturally when idle
 func modeBQUICConfig() *quic.Config {
 	return &quic.Config{
 		HandshakeIdleTimeout:  10 * time.Second,
@@ -951,7 +996,7 @@ func (h *Host) connectViaICEForDHT(ctx context.Context, er *protocol.EndpointRec
 	}
 
 	room := signaling.RoomID(h.addr.String(), er.Address.String())
-	iceURLs := h.mergeICEURLs(ctx)
+	iceURLs, _, _ := h.mergeICEURLs(ctx, false)
 
 	if len(signalURLs) == 1 {
 		return h.tryICEForDHT(ctx, nodeCert, er.Address, signalURLs[0], room, iceURLs)
@@ -979,19 +1024,28 @@ func (h *Host) connectViaICEForDHT(ctx context.Context, er *protocol.EndpointRec
 		}()
 	}
 
+	expectNID := a2al.NodeIDFromAddress(er.Address)
 	var errs []error
-	for range signalURLs {
+	for i := 0; i < len(signalURLs); i++ {
 		r := <-ch
 		if r.err == nil {
 			raceCancel()
-			// Drain remaining goroutine results in background, closing any redundant connections.
-			go func(remaining int) {
-				for i := 0; i < remaining; i++ {
-					if r2 := <-ch; r2.err == nil && r2.qc != nil {
-						_ = r2.qc.CloseWithError(0, "superseded by faster hub")
+			// Drain remaining hub goroutine results (exact count = len-i-1 so no
+			// goroutine ever blocks permanently when earlier hubs failed) and hand
+			// any additional Mode B connections to DHTpunchPool for EKM tie-break.
+			if remaining := len(signalURLs) - i - 1; remaining > 0 {
+				go func(rem int) {
+					for j := 0; j < rem; j++ {
+						if r2 := <-ch; r2.err == nil && r2.qc != nil {
+							if h.punchPool != nil {
+								h.punchPool.addConn(expectNID, r2.qc)
+							} else {
+								_ = r2.qc.CloseWithError(0, "superseded by faster hub")
+							}
+						}
 					}
-				}
-			}(len(signalURLs) - 1)
+				}(remaining)
+			}
 			return r.qc, r.peerUDP, r.isDirect, nil
 		}
 		errs = append(errs, r.err)
@@ -1004,8 +1058,9 @@ func (h *Host) connectViaICEForDHT(ctx context.Context, er *protocol.EndpointRec
 // ICE connectivity checks and DCUtR punch run in parallel; the first
 // established QUIC connection wins. No agent-route control stream is opened
 // (Mode B carries raw DHT messages only). isDirect is true when the winning
-// path used host/srflx candidates on both sides (no prflx punch, no relay) —
-// Phase 8 reclassification trigger; DCUtR punch paths yield isDirect=false.
+// path uses host/srflx candidates on both sides (no prflx punch, no relay),
+// admitting the peer to the standard routing bucket; DCUtR punch paths yield
+// isDirect=false.
 func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRemote a2al.Address, signalBase, room string, iceURLs []*stun.URI) (quic.Connection, *net.UDPAddr, bool, error) {
 	wsURL, err := signaling.AppendRoomToICEURL(signalBase, room)
 	if err != nil {
@@ -1038,7 +1093,7 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 			case <-time.After(noAgentRetryDelay):
 			}
 		}
-		sess, remoteCred, lerr = startICESessionOpts(ctx, wsURL, iceURLs, true, false, true, h.cfg.ICENetworkTypes, hints, deferICE)
+		sess, remoteCred, lerr = startICESessionOpts(ctx, wsURL, iceURLs, true, false, iceRelayPolicy{}, h.cfg.ICENetworkTypes, hints, deferICE, h.iceNetFactory)
 		if !errors.Is(lerr, ErrNoAgent) {
 			break
 		}
@@ -1127,9 +1182,18 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 	// Punch goroutine: DCUtR concurrent path via 4121.
 	// Uses the same signaling WebSocket as ICE; orthogonal to ICE (different
 	// socket, existing natsense-warmed NAT mapping).
+	expectNID := a2al.NodeIDFromAddress(expectRemote)
 	go func() {
 		punchOutCh := make(chan punchWin, 2)
-		if pErr := h.punchDial(raceCtx, sess, true, cert, expectRemote, modeBQUICConfig(), punchOutCh, markRound1Fired); pErr != nil {
+		var punchOpts *punchDialOptions
+		if expectRemote != (a2al.Address{}) && h.punchPool != nil {
+			punchOpts = &punchDialOptions{
+				onStray: func(w punchWin) {
+					h.punchPool.addConnWithTeardown(expectNID, w.qc, w.teardown)
+				},
+			}
+		}
+		if pErr := h.punchDialWithOptions(raceCtx, sess, true, cert, expectRemote, modeBQUICConfig(), punchOutCh, markRound1Fired, punchOpts); pErr != nil {
 			ch <- dhtResult{pathEnd: true, err: pErr}
 			return
 		}
@@ -1175,7 +1239,11 @@ func (h *Host) tryICEForDHT(ctx context.Context, cert tls.Certificate, expectRem
 				rem--
 				continue
 			}
-			dropLoserQUIC(r.qc, r.teardown)
+			if (!win.fromICE && r.fromICE) || h.punchPool == nil || r.qc == nil {
+				dropLoserQUIC(r.qc, r.teardown)
+				continue
+			}
+			h.punchPool.addConnWithTeardown(expectNID, r.qc, r.teardown)
 		}
 	}
 

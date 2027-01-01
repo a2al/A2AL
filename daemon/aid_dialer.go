@@ -65,11 +65,12 @@ func (dd *daemonDialer) Dial(ctx context.Context, remote a2al.Address) (io.ReadW
 
 	// Acquire a pooled QUIC connection and open a new stream.
 	// Uses the node identity as the local AID (consistent with execFetch).
-	conn, _, err := dd.d.connPool.acquire(ctx, dd.d.nodeAddr, remote, er, false, true)
+	nr := dd.d.disableRelayDefault()
+	conn, _, err := dd.d.connPool.acquire(ctx, dd.d.nodeAddr, remote, er, nr, true)
 	if err != nil {
 		return nil, errConnectQUIC
 	}
-	_, stream, _, err := dd.d.openPooled(ctx, dd.d.nodeAddr, remote, er, false, true, conn, func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
+	_, stream, _, err := dd.d.openPooled(ctx, dd.d.nodeAddr, remote, er, nr, true, conn, func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
 		return dd.d.openAdmittedStream(ctx, c, "")
 	})
 	if err != nil {
@@ -146,6 +147,10 @@ func (d *Daemon) proxyRemoteCAS(w http.ResponseWriter, r *http.Request, remote a
 }
 
 func (d *Daemon) dialCAS(ctx context.Context, local, remote a2al.Address, token string) (io.ReadWriteCloser, error) {
+	return d.dialCASWithOpts(ctx, local, remote, token, d.disableRelayDefault())
+}
+
+func (d *Daemon) dialCASWithOpts(ctx context.Context, local, remote a2al.Address, token string, noRelay bool) (io.ReadWriteCloser, error) {
 	rctx, rcancel := context.WithTimeout(ctx, 20*time.Second)
 	er, contacted, err := d.resolveTracked(rctx, remote)
 	rcancel()
@@ -160,14 +165,20 @@ func (d *Daemon) dialCAS(ctx context.Context, local, remote a2al.Address, token 
 	if local == (a2al.Address{}) {
 		local = d.nodeAddr
 	}
-	conn, _, err := d.connPool.acquire(ctx, local, remote, er, false, true)
+	conn, _, err := d.connPool.acquire(ctx, local, remote, er, noRelay, true)
 	if err != nil {
+		if errors.Is(err, host.ErrRelayRequired) || errors.Is(err, host.ErrRelayQuotaExceeded) {
+			return nil, err
+		}
 		return nil, errConnectQUIC
 	}
-	_, stream, _, err := d.openPooled(ctx, local, remote, er, false, true, conn, func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
+	_, stream, _, err := d.openPooled(ctx, local, remote, er, noRelay, true, conn, func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
 		return host.AdmitCASStream(ctx, c, token)
 	})
 	if err != nil {
+		if errors.Is(err, host.ErrRelayRequired) || errors.Is(err, host.ErrRelayQuotaExceeded) {
+			return nil, err
+		}
 		return nil, fetchStreamErr(err)
 	}
 	return stream, nil

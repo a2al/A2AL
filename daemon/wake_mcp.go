@@ -5,7 +5,7 @@ package daemon
 
 import (
 	"context"
-	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -31,7 +31,7 @@ func (d *Daemon) mcpWakeHandle(ctx context.Context, ss *mcp.ServerSession, p *mc
 		return nil, err
 	}
 	if !d.isLocalAID(aid) {
-		return nil, errors.New("not found")
+		return nil, fmt.Errorf("aid %s is not registered with this daemon; call a2al_agents_list to see valid local identities", aid)
 	}
 	visible := d.pendingVisibleAIDs(ctx, ss)
 	ok := false
@@ -42,7 +42,7 @@ func (d *Daemon) mcpWakeHandle(ctx context.Context, ss *mcp.ServerSession, p *mc
 		}
 	}
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, fmt.Errorf("aid %s is not registered with this daemon; call a2al_agents_list to see valid local identities", aid)
 	}
 	if d.wake == nil {
 		return mcpOK(map[string]any{"handle": ""}), nil

@@ -94,8 +94,14 @@ func TestICEPruneKeepsSelectedPath(t *testing.T) {
 	}
 	aCh, bCh := make(chan res, 1), make(chan res, 1)
 	v4Only := []ice.NetworkType{ice.NetworkTypeUDP4}
-	go func() { s, e := runICESession(ctx, wsURL, nil, true, true, false, v4Only, nil); aCh <- res{s, e} }()
-	go func() { s, e := runICESession(ctx, wsURL, nil, false, true, false, v4Only, nil); bCh <- res{s, e} }()
+	go func() {
+		s, e := runICESession(ctx, wsURL, nil, true, true, iceRelayPolicy{}, v4Only, nil)
+		aCh <- res{s, e}
+	}()
+	go func() {
+		s, e := runICESession(ctx, wsURL, nil, false, true, iceRelayPolicy{}, v4Only, nil)
+		bCh <- res{s, e}
+	}()
 	a, b := <-aCh, <-bCh
 	if a.e != nil || b.e != nil {
 		t.Fatal(a.e, b.e)

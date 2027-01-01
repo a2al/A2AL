@@ -226,11 +226,11 @@ func TestICESessionHostOnlyLoopback(t *testing.T) {
 
 	v4Only := []ice.NetworkType{ice.NetworkTypeUDP4}
 	go func() {
-		s, e := runICESession(ctx, wsURL, nil, true, true, false, v4Only, nil)
+		s, e := runICESession(ctx, wsURL, nil, true, true, iceRelayPolicy{}, v4Only, nil)
 		ctrlCh <- res{s, e}
 	}()
 	go func() {
-		s, e := runICESession(ctx, wsURL, nil, false, true, false, v4Only, nil)
+		s, e := runICESession(ctx, wsURL, nil, false, true, iceRelayPolicy{}, v4Only, nil)
 		othCh <- res{s, e}
 	}()
 

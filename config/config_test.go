@@ -126,3 +126,133 @@ func TestApplyEnv(t *testing.T) {
 		t.Fatal("DisableUPnP want true")
 	}
 }
+
+func TestValidate_TURNAndInboundRelay(t *testing.T) {
+	// Valid inbound_relay values.
+	for _, mode := range []string{"", "accept", "provide", "reject"} {
+		c := Default()
+		c.InboundRelay = mode
+		if err := c.Validate(); err != nil {
+			t.Fatalf("inbound_relay=%q unexpected err: %v", mode, err)
+		}
+	}
+	c := Default()
+	c.InboundRelay = "invalid"
+	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "inbound_relay") {
+		t.Fatalf("want inbound_relay error, got %v", err)
+	}
+
+	// Valid TURNServerConfig cases.
+	validCases := []struct {
+		name string
+		ts   TURNServerConfig
+	}{
+		{
+			name: "static single url",
+			ts: TURNServerConfig{
+				URL:            "turn:turn.example.com:3478?transport=udp",
+				CredentialType: "static",
+				Username:       "u",
+				Credential:     "p",
+			},
+		},
+		{
+			name: "hmac urls with empty username (defaults to node_aid)",
+			ts: TURNServerConfig{
+				URLs:           []string{"turn:turn.example.com:3478?transport=udp", "turns:turn.example.com:5349?transport=tcp"},
+				CredentialType: "hmac",
+				Credential:     "shared-secret",
+				TTLSeconds:     3600,
+			},
+		},
+		{
+			name: "http without static url (returned in json) with sign_aid",
+			ts: TURNServerConfig{
+				CredentialType: "http",
+				CredentialURL:  "https://turn.example.com/v1/cred",
+				Method:         "POST",
+				Headers:        map[string]string{"Content-Type": "application/json"},
+				Body:           `{"ttl":300}`,
+				SignAID:        true,
+			},
+		},
+		{
+			name: "rest_api legacy alias with GET",
+			ts: TURNServerConfig{
+				URL:            "turn:turn.example.com:3478",
+				CredentialType: "rest_api",
+				CredentialURL:  "https://example.metered.live/api/v1/turn/credentials?apiKey=test",
+				Method:         "GET",
+			},
+		},
+	}
+	for _, tc := range validCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.TURNServers = []TURNServerConfig{tc.ts}
+			if err := cfg.Validate(); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+
+	// Invalid TURNServerConfig cases.
+	invalidCases := []struct {
+		name string
+		ts   TURNServerConfig
+	}{
+		{
+			name: "static missing creds",
+			ts:   TURNServerConfig{URL: "turn:turn.example.com:3478", CredentialType: "static"},
+		},
+		{
+			name: "static embedded credentials",
+			ts:   TURNServerConfig{URL: "turn:u:p@turn.example.com:3478", Username: "u", Credential: "p"},
+		},
+		{
+			name: "stun scheme rejected for turn server",
+			ts:   TURNServerConfig{URL: "stun:stun.example.com:3478", Username: "u", Credential: "p"},
+		},
+		{
+			name: "hmac missing url",
+			ts:   TURNServerConfig{CredentialType: "hmac", Credential: "secret"},
+		},
+		{
+			name: "hmac missing secret",
+			ts:   TURNServerConfig{URL: "turn:turn.example.com:3478", CredentialType: "hmac"},
+		},
+		{
+			name: "http missing credential_url",
+			ts:   TURNServerConfig{CredentialType: "http"},
+		},
+		{
+			name: "http non-http scheme",
+			ts:   TURNServerConfig{CredentialType: "http", CredentialURL: "ftp://turn.example.com/cred"},
+		},
+		{
+			name: "http sign_aid rejects userinfo",
+			ts:   TURNServerConfig{CredentialType: "http", CredentialURL: "https://user:pass@turn.example.com/cred", SignAID: true},
+		},
+		{
+			name: "http invalid method",
+			ts:   TURNServerConfig{CredentialType: "http", CredentialURL: "https://turn.example.com/cred", Method: "DELETE"},
+		},
+		{
+			name: "negative ttl",
+			ts:   TURNServerConfig{URL: "turn:turn.example.com:3478", CredentialType: "hmac", Credential: "sec", TTLSeconds: -1},
+		},
+		{
+			name: "unknown credential_type",
+			ts:   TURNServerConfig{URL: "turn:turn.example.com:3478", CredentialType: "oauth"},
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.TURNServers = []TURNServerConfig{tc.ts}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("expected validation error for %+v", tc.ts)
+			}
+		})
+	}
+}

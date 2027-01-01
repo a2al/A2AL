@@ -12,17 +12,28 @@ package mobile
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/a2al/a2al/daemon"
 )
 
+const (
+	stopWaitTimeout       = 5 * time.Second
+	cancelSyncWaitTimeout = 5 * time.Second
+)
+
 var (
-	mu       sync.Mutex
-	active   *daemon.Daemon
-	cancelFn context.CancelFunc
-	apiAddr  string
+	mu         sync.Mutex
+	active     *daemon.Daemon
+	cancelFn   context.CancelFunc
+	runDone    chan struct{}
+	apiAddr    string
+	syncCancel context.CancelFunc
+	syncDone   chan struct{}
 )
 
 // Start launches the a2ald daemon in the background.
@@ -42,13 +53,17 @@ func Start(dataDir string) error {
 	active = d
 	apiAddr = d.APIAddr()
 	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	cancelFn = cancel
+	runDone = done
 	go func() {
+		defer close(done)
 		_ = d.Run(ctx, false)
 		mu.Lock()
 		if active == d {
 			active = nil
 			cancelFn = nil
+			runDone = nil
 			apiAddr = ""
 		}
 		mu.Unlock()
@@ -60,12 +75,22 @@ func Start(dataDir string) error {
 // It is safe to call Stop even if the daemon is not running.
 func Stop() {
 	mu.Lock()
-	defer mu.Unlock()
-	if cancelFn != nil {
-		cancelFn()
-		cancelFn = nil
-		active = nil
-		apiAddr = ""
+	cancel := cancelFn
+	done := runDone
+	cancelFn = nil
+	runDone = nil
+	active = nil
+	apiAddr = ""
+	mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(stopWaitTimeout):
+		}
 	}
 }
 
@@ -97,4 +122,84 @@ func IsRunning() bool {
 	mu.Lock()
 	defer mu.Unlock()
 	return cancelFn != nil
+}
+
+// SyncOnce runs a short-lived, outbound-only synchronization pass against
+// dataDir without starting the persistent daemon, HTTP server, or any DHT
+// endpoint publishing. optsJSON is an optional JSON object matching
+// daemon.SyncOptions; empty string uses defaults.
+//
+// Returns a JSON-encoded daemon.SyncResult. When the foreground daemon is
+// already running in this process or holds the DataDir lock, SyncOnce returns
+// quickly with {"ok":false,"skipped_reason":"data_dir_locked"} and a nil error.
+func SyncOnce(dataDir, optsJSON string) (string, error) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", errors.New("a2al: dataDir is required")
+	}
+
+	var opts daemon.SyncOptions
+	if trimmed := strings.TrimSpace(optsJSON); trimmed != "" {
+		if err := json.Unmarshal([]byte(trimmed), &opts); err != nil {
+			return "", err
+		}
+	}
+	opts.DataDir = dataDir
+
+	mu.Lock()
+	if cancelFn != nil {
+		mu.Unlock()
+		b, _ := json.Marshal(daemon.SyncResult{OK: false, SkippedReason: "data_dir_locked"})
+		return string(b), nil
+	}
+	if syncCancel != nil {
+		mu.Unlock()
+		b, _ := json.Marshal(daemon.SyncResult{OK: false, SkippedReason: "sync_in_progress"})
+		return string(b), nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	syncCancel = cancel
+	syncDone = done
+	mu.Unlock()
+
+	defer func() {
+		cancel()
+		mu.Lock()
+		if syncDone == done {
+			syncCancel = nil
+			syncDone = nil
+		}
+		mu.Unlock()
+		close(done)
+	}()
+
+	res, err := daemon.SyncOnce(ctx, opts)
+	if err != nil {
+		return "", err
+	}
+	b, merr := json.Marshal(res)
+	if merr != nil {
+		return "", merr
+	}
+	return string(b), nil
+}
+
+// CancelSync cancels an in-flight SyncOnce pass and waits briefly (up to 5 s)
+// for it to flush stores and release the DataDir lock so a subsequent Start
+// does not race on daemon.lock. Safe to call when no sync is running (no-op).
+func CancelSync() {
+	mu.Lock()
+	cancel := syncCancel
+	done := syncDone
+	mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(cancelSyncWaitTimeout):
+		}
+	}
 }

@@ -108,7 +108,7 @@ func (d *Daemon) SendEnvelope(ctx context.Context, local, remote a2al.Address, k
 
 func (d *Daemon) liveEnvelopeConn(local, remote a2al.Address) (quic.Connection, bool) {
 	if d.connPool != nil && d.h != nil {
-		if conn := d.connPool.getLive(local, remote); conn != nil && d.h.PeerEnvelopeStream(conn) {
+		if conn := d.connPool.getLiveFor(local, remote, d.disableRelayDefault()); conn != nil && d.h.PeerEnvelopeStream(conn) {
 			return conn, false
 		}
 	}

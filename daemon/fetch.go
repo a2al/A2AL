@@ -187,7 +187,8 @@ func (d *Daemon) execFetch(ctx context.Context, localAID, remoteAID a2al.Address
 	// Returns errConnectQUIC when the connection appears dead so the caller can
 	// retry once.
 	doFetch := func() (fetchResp, error) {
-		conn, _, err := d.connPool.acquire(ctx, localAID, remoteAID, er, false, true)
+		nr := d.disableRelayDefault()
+		conn, _, err := d.connPool.acquire(ctx, localAID, remoteAID, er, nr, true)
 		if err != nil {
 			return fetchResp{}, errConnectQUIC
 		}
@@ -198,7 +199,7 @@ func (d *Daemon) execFetch(ctx context.Context, localAID, remoteAID a2al.Address
 		open := func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
 			return d.openAdmittedStream(ctx, c, req.AccessToken)
 		}
-		_, stream, _, err := d.openPooled(sctx, localAID, remoteAID, er, false, true, conn, open)
+		_, stream, _, err := d.openPooled(sctx, localAID, remoteAID, er, nr, true, conn, open)
 		if err != nil {
 			return fetchResp{}, fetchStreamErr(err)
 		}
@@ -260,7 +261,8 @@ func (d *Daemon) execFetchCAS(ctx context.Context, localAID, remoteAID a2al.Addr
 	}
 
 	doFetch := func() (fetchResp, error) {
-		conn, _, err := d.connPool.acquire(ctx, localAID, remoteAID, er, false, true)
+		nr := d.disableRelayDefault()
+		conn, _, err := d.connPool.acquire(ctx, localAID, remoteAID, er, nr, true)
 		if err != nil {
 			return fetchResp{}, errConnectQUIC
 		}
@@ -269,7 +271,7 @@ func (d *Daemon) execFetchCAS(ctx context.Context, localAID, remoteAID a2al.Addr
 		open := func(ctx context.Context, c quic.Connection) (quic.Stream, error) {
 			return host.AdmitCASStream(ctx, c, req.AccessToken)
 		}
-		_, stream, _, err := d.openPooled(sctx, localAID, remoteAID, er, false, true, conn, open)
+		_, stream, _, err := d.openPooled(sctx, localAID, remoteAID, er, nr, true, conn, open)
 		if err != nil {
 			return fetchResp{}, fetchStreamErr(err)
 		}

@@ -1,7 +1,7 @@
 // Copyright 2026 The A2AL Authors. All rights reserved.
 // SPDX-License-Identifier: MPL-2.0
 
-// Package config holds Phase 3 daemon TOML settings (library layer; daemon owns persistence).
+// Package config defines daemon TOML configuration settings and validation.
 package config
 
 import (
@@ -13,21 +13,28 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"github.com/pion/stun/v2"
 )
 
 // TURNServerConfig is the TOML/JSON-serializable form of a TURN relay server.
 // CredentialType selects the credential method: "static" (default), "hmac", or "rest_api".
 type TURNServerConfig struct {
-	URL            string `toml:"url" json:"url"`
-	CredentialType string `toml:"credential_type" json:"credential_type"`
-	Username       string `toml:"username" json:"username"`
+	URL            string   `toml:"url,omitempty" json:"url,omitempty"`
+	URLs           []string `toml:"urls,omitempty" json:"urls,omitempty"`
+	CredentialType string   `toml:"credential_type,omitempty" json:"credential_type,omitempty"`
+	Username       string   `toml:"username,omitempty" json:"username,omitempty"`
 	// Credential is the static password (static), HMAC shared secret (hmac),
 	// or Authorization header value for the REST API call (rest_api).
-	Credential    string `toml:"credential" json:"credential"`
-	CredentialURL string `toml:"credential_url" json:"credential_url"`
+	Credential    string            `toml:"credential,omitempty" json:"credential,omitempty"`
+	CredentialURL string            `toml:"credential_url,omitempty" json:"credential_url,omitempty"`
+	Method        string            `toml:"method,omitempty" json:"method,omitempty"`
+	Headers       map[string]string `toml:"headers,omitempty" json:"headers,omitempty"`
+	Body          string            `toml:"body,omitempty" json:"body,omitempty"`
+	TTLSeconds    int               `toml:"ttl_seconds,omitempty" json:"ttl_seconds,omitempty"`
+	SignAID       bool              `toml:"sign_aid,omitempty" json:"sign_aid,omitempty"`
 }
 
-// Config is the a2ald configuration (spec Phase 3).
+// Config holds the configuration settings for a2ald.
 type Config struct {
 	ListenAddr       string   `toml:"listen_addr" json:"listen_addr"`
 	QUICListenAddr   string   `toml:"quic_listen_addr" json:"quic_listen_addr"`
@@ -94,6 +101,14 @@ type Config struct {
 	// override enables it. Default false (relay allowed).
 	DisableRelay bool `toml:"disable_relay" json:"disable_relay,omitempty"`
 
+	// InboundRelay controls TURN relay behaviour on incoming data-plane ICE connections:
+	//   "" or "accept" (default): Caller-Pays — do not allocate local TURN for
+	//     incoming callers, but accept remote relay candidates sent by callers.
+	//   "provide": Callee-Pays — also allocate local TURN for incoming callers.
+	//   "reject": Direct-only inbound — neither allocate local TURN nor accept
+	//     remote relay candidates from callers.
+	InboundRelay string `toml:"inbound_relay,omitempty" json:"inbound_relay,omitempty"`
+
 	// Update controls the auto-update behaviour.
 	Update UpdateConfig `toml:"update" json:"update,omitempty"`
 
@@ -125,7 +140,7 @@ type UpdateConfig struct {
 	Auto bool `toml:"auto" json:"auto"`
 }
 
-// Default returns a copy with zero values filled to spec defaults.
+// Default returns a Config initialized with default values.
 // Update.Auto is true by default.
 func Default() Config {
 	return Config{
@@ -178,21 +193,14 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: ice_signal_urls[%d] must use ws:// or wss:// scheme", i)
 		}
 	}
+	switch c.InboundRelay {
+	case "", "accept", "provide", "reject":
+	default:
+		return fmt.Errorf("config: inbound_relay must be accept, provide, or reject (got %q)", c.InboundRelay)
+	}
 	for i, ts := range c.TURNServers {
-		if ts.URL == "" {
-			return fmt.Errorf("config: turn_servers[%d]: url required", i)
-		}
-		if strings.Contains(ts.URL, "@") {
-			return fmt.Errorf("config: turn_servers[%d]: url must not contain credentials (use username/credential fields)", i)
-		}
-		switch ts.CredentialType {
-		case "", "static", "hmac":
-		case "rest_api":
-			if ts.CredentialURL == "" {
-				return fmt.Errorf("config: turn_servers[%d]: credential_url required for rest_api", i)
-			}
-		default:
-			return fmt.Errorf("config: turn_servers[%d]: credential_type must be static, hmac, or rest_api", i)
+		if err := validateTURNServerConfig(i, ts); err != nil {
+			return err
 		}
 	}
 	if s := strings.TrimSpace(c.SignalListenAddr); s != "" && !strings.EqualFold(s, "off") {
@@ -208,6 +216,84 @@ func (c *Config) Validate() error {
 		if strings.Contains(t, "@") {
 			return fmt.Errorf("config: ice_publish_turns must not contain credentials (found '@' in %q)", t)
 		}
+	}
+	return nil
+}
+
+func validateTURNServerConfig(idx int, ts TURNServerConfig) error {
+	var allURLs []string
+	if ts.URL != "" {
+		allURLs = append(allURLs, ts.URL)
+	}
+	for j, raw := range ts.URLs {
+		if raw == "" {
+			return fmt.Errorf("config: turn_servers[%d].urls[%d]: empty url", idx, j)
+		}
+		allURLs = append(allURLs, raw)
+	}
+	for _, raw := range allURLs {
+		if err := validateTURNURI(idx, raw); err != nil {
+			return err
+		}
+	}
+	if ts.TTLSeconds < 0 {
+		return fmt.Errorf("config: turn_servers[%d]: ttl_seconds must be >= 0", idx)
+	}
+	for k, v := range ts.Headers {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k+v, "\r\n") {
+			return fmt.Errorf("config: turn_servers[%d]: invalid header %q", idx, k)
+		}
+	}
+	switch ts.CredentialType {
+	case "", "static":
+		if len(allURLs) == 0 {
+			return fmt.Errorf("config: turn_servers[%d]: url or urls required", idx)
+		}
+		if ts.Username == "" || ts.Credential == "" {
+			return fmt.Errorf("config: turn_servers[%d]: username and credential required for static", idx)
+		}
+	case "hmac":
+		if len(allURLs) == 0 {
+			return fmt.Errorf("config: turn_servers[%d]: url or urls required for hmac", idx)
+		}
+		if ts.Credential == "" {
+			return fmt.Errorf("config: turn_servers[%d]: credential (shared secret) required for hmac", idx)
+		}
+	case "http", "rest_api":
+		if ts.CredentialURL == "" {
+			return fmt.Errorf("config: turn_servers[%d]: credential_url required for %s", idx, ts.CredentialType)
+		}
+		u, err := url.Parse(ts.CredentialURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("config: turn_servers[%d]: credential_url must be a valid http:// or https:// URL", idx)
+		}
+		if ts.SignAID && u.User != nil {
+			return fmt.Errorf("config: turn_servers[%d]: credential_url must not contain userinfo when sign_aid is enabled", idx)
+		}
+		switch strings.ToUpper(strings.TrimSpace(ts.Method)) {
+		case "", "GET", "POST":
+		default:
+			return fmt.Errorf("config: turn_servers[%d]: method must be GET or POST (got %q)", idx, ts.Method)
+		}
+	default:
+		return fmt.Errorf("config: turn_servers[%d]: credential_type must be static, hmac, http, or rest_api", idx)
+	}
+	return nil
+}
+
+func validateTURNURI(idx int, raw string) error {
+	if strings.Contains(raw, "@") {
+		return fmt.Errorf("config: turn_servers[%d]: url must not contain credentials (use username/credential fields)", idx)
+	}
+	u, err := stun.ParseURI(raw)
+	if err != nil {
+		return fmt.Errorf("config: turn_servers[%d]: invalid TURN URL %q: %v", idx, raw, err)
+	}
+	if u.Scheme != stun.SchemeTypeTURN && u.Scheme != stun.SchemeTypeTURNS {
+		return fmt.Errorf("config: turn_servers[%d]: url %q must use turn: or turns: scheme", idx, raw)
+	}
+	if u.Host == "" || u.Port <= 0 || u.Port > 65535 {
+		return fmt.Errorf("config: turn_servers[%d]: invalid TURN host or port in %q", idx, raw)
 	}
 	return nil
 }
@@ -306,5 +392,5 @@ var RestartRequiredKeys = []string{
 	"listen_addr", "quic_listen_addr", "bootstrap", "api_addr", "key_dir",
 	"disable_upnp", "fallback_host", "min_observed_peers",
 	"ice_signal_url", "ice_signal_urls", "ice_stun_urls", "ice_turn_urls",
-	"turn_servers", "ice_publish_turns", "signal_listen_addr",
+	"ice_publish_turns", "signal_listen_addr",
 }

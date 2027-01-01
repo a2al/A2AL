@@ -4,6 +4,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"errors"
@@ -15,7 +16,7 @@ import (
 	"github.com/a2al/a2al/protocol"
 )
 
-// SendMailbox encrypts a message for recipient using the host default identity (spec §4.4–4.6).
+// SendMailbox encrypts a message for recipient using the host default identity.
 func (h *Host) SendMailbox(ctx context.Context, recipient a2al.Address, msgType uint8, body []byte) error {
 	return h.SendMailboxForAgent(ctx, h.addr, recipient, msgType, body)
 }
@@ -36,10 +37,10 @@ func (h *Host) BuildMailboxSignedRecord(ctx context.Context, agentAddr, recipien
 
 	now := time.Now()
 
-	// Fast path: cached recipient pubkey from a prior mailbox exchange.
+	// Fast path: cached recipient pubkey from a prior verified exchange.
 	var recipientPub ed25519.PublicKey
-	if v, ok := h.peerPubkeys.Load(recipient); ok {
-		recipientPub = v.(ed25519.PublicKey)
+	if pub, ok := h.CachedPeerPubkey(recipient); ok {
+		recipientPub = pub
 	}
 
 	if len(recipientPub) != ed25519.PublicKeySize {
@@ -48,13 +49,14 @@ func (h *Host) BuildMailboxSignedRecord(ctx context.Context, agentAddr, recipien
 			return protocol.SignedRecord{}, fmt.Errorf("a2al/host: recipient endpoint: %w", err)
 		}
 		for _, r := range recs {
-			if r.RecType != protocol.RecTypeEndpoint {
+			if r.RecType != protocol.RecTypeEndpoint || !bytes.Equal(r.Address, recipient[:]) {
 				continue
 			}
 			if err := protocol.VerifySignedRecord(r, now); err != nil {
 				continue
 			}
 			recipientPub = append(ed25519.PublicKey(nil), r.Pubkey...)
+			h.storeVerifiedPeerPubkey(recipient, recipientPub)
 			break
 		}
 	}
@@ -96,7 +98,7 @@ func (h *Host) SendMailboxForAgent(ctx context.Context, agentAddr, recipient a2a
 	return h.PublishMailboxRecord(ctx, recipient, rec)
 }
 
-// PollMailbox aggregates mailbox records for the host default AID (spec §4.4–4.6).
+// PollMailbox aggregates mailbox records for the host default AID.
 func (h *Host) PollMailbox(ctx context.Context) ([]protocol.MailboxMessage, error) {
 	return h.PollMailboxForAgent(ctx, h.addr)
 }
@@ -168,7 +170,7 @@ func (h *Host) PollMailboxForAgent(ctx context.Context, agentAddr a2al.Address) 
 		// Cache the sender's verified public key so future replies to this
 		// peer can skip the DHT endpoint lookup in SendMailboxForAgent.
 		if len(msg.SenderPubkey) == ed25519.PublicKeySize {
-			h.peerPubkeys.Store(msg.Sender, msg.SenderPubkey)
+			h.storeVerifiedPeerPubkey(msg.Sender, msg.SenderPubkey)
 		}
 		out = append(out, msg)
 	}
@@ -192,7 +194,7 @@ func (h *Host) DecryptMailboxRecordFor(agentAddr a2al.Address, sr protocol.Signe
 		return zero, err
 	}
 	if len(msg.SenderPubkey) == ed25519.PublicKeySize {
-		h.peerPubkeys.Store(msg.Sender, msg.SenderPubkey)
+		h.storeVerifiedPeerPubkey(msg.Sender, msg.SenderPubkey)
 	}
 	return msg, nil
 }
@@ -222,7 +224,7 @@ func (h *Host) DecryptMailboxRecords(agentAddr a2al.Address, recs []protocol.Sig
 			continue
 		}
 		if len(msg.SenderPubkey) == ed25519.PublicKeySize {
-			h.peerPubkeys.Store(msg.Sender, msg.SenderPubkey)
+			h.storeVerifiedPeerPubkey(msg.Sender, msg.SenderPubkey)
 		}
 		out = append(out, msg)
 	}

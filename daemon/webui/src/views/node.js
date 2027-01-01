@@ -3,6 +3,7 @@ import { getToken, setToken, api } from '../api.js';
 import { vaultSave, vaultIsLocked, vaultHasStored, vaultUnlock, vaultClear,
          shadowHas, shadowSave, shadowClear, shadowVerify } from '../vault.js';
 import { lampHTML, mountRemoteAdmin } from '../remote-admin-panel.js';
+import { custodyLampHTML, mountCustodyHost } from '../custody-host-panel.js';
 import { QR_ICON_SVG, openQrModal } from '../qr.js';
 
 const RESTART_FIELDS = new Set([
@@ -31,6 +32,9 @@ const CFG_DEFAULTS = {
   log_level: 'info',
   auto_publish: true,
   signal_listen_addr: '',
+  turn_servers: [],
+  disable_relay: false,
+  inbound_relay: 'accept',
 };
 
 const CFG_EMPTY_NOTES = {
@@ -39,6 +43,7 @@ const CFG_EMPTY_NOTES = {
   key_dir: '<data-dir>/keys/',
   api_token: 'no authentication',
   signal_listen_addr: 'same port as listen_addr',
+  inbound_relay: 'accept',
 };
 
 const NAT = {
@@ -58,7 +63,54 @@ function cfgIsEmpty(k, val) {
 function cfgIsDefault(k, val) {
   const def = CFG_DEFAULTS[k];
   if (Array.isArray(def)) return Array.isArray(val) && val.length === 0;
+  if (k === 'inbound_relay') return !val || val === 'accept';
+  if (typeof def === 'boolean') return Boolean(val) === def;
   return val === def;
+}
+
+function normTurnType(t) {
+  if (!t || t === 'static') return 'static';
+  if (t === 'rest_api') return 'http';
+  return t;
+}
+
+function turnServerURLs(ts) {
+  const out = [];
+  const seen = new Set();
+  const add = (u) => {
+    const s = (u || '').trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  };
+  add(ts?.url);
+  for (const u of (ts?.urls || [])) add(u);
+  return out;
+}
+
+function normalizeTurnListForCompare(list) {
+  return (Array.isArray(list) ? list : []).map((ts) => {
+    const typ = normTurnType(ts?.credential_type);
+    const urls = turnServerURLs(ts);
+    const obj = { credential_type: typ };
+    if (urls.length === 1) obj.url = urls[0];
+    else if (urls.length > 1) obj.urls = urls;
+    if (ts?.username) obj.username = ts.username;
+    if (ts?.credential) obj.credential = ts.credential;
+    if (ts?.credential_url) obj.credential_url = ts.credential_url;
+    const meth = (ts?.method || (typ === 'http' ? 'POST' : '')).toUpperCase();
+    if (typ === 'http' && meth) obj.method = meth;
+    if (ts?.headers && Object.keys(ts.headers).length > 0) {
+      const sorted = {};
+      for (const hk of Object.keys(ts.headers).sort()) sorted[hk] = ts.headers[hk];
+      obj.headers = sorted;
+    }
+    if (ts?.body) obj.body = ts.body;
+    if (ts?.ttl_seconds > 0) obj.ttl_seconds = Number(ts.ttl_seconds);
+    if (ts?.sign_aid) obj.sign_aid = true;
+    return obj;
+  });
 }
 
 export async function renderNode(mount, ctx) {
@@ -71,12 +123,14 @@ export async function renderNode(mount, ctx) {
   let stats = null;
   let status = null;
   let ra = { enabled: false };
+  let custodyState = { config: { enabled: false } };
   try {
-    [host, stats, status, ra] = await Promise.all([
+    [host, stats, status, ra, custodyState] = await Promise.all([
       api('/debug/host'),
       api('/debug/stats'),
       api('/status'),
       api('/node/remote-admin').catch(() => ({ enabled: false })),
+      api('/node/custody').catch(() => ({ config: { enabled: false } })),
     ]);
   } catch (e) {
     root.innerHTML = `<p style="color:var(--error)">${esc(t('common.error', { msg: e.message }))}</p>`;
@@ -91,9 +145,14 @@ export async function renderNode(mount, ctx) {
   card.innerHTML = `
     <div class="card-h" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
       <span>${esc(t('node.title'))}</span>
-      <button type="button" class="btn btn-secondary btn-sm" id="raOpen" style="flex-shrink:0">
-        ${lampHTML(!!ra.enabled, esc)} ${esc(t('node.ra.btn'))}
-      </button>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <button type="button" class="btn btn-secondary btn-sm" id="custodyOpen" style="flex-shrink:0">
+          ${custodyLampHTML(!!(custodyState.config && custodyState.config.enabled))} ${esc(t('custody.host.btn'))}
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" id="raOpen" style="flex-shrink:0">
+          ${lampHTML(!!ra.enabled, esc)} ${esc(t('node.ra.btn'))}
+        </button>
+      </div>
     </div>
     <div class="card-b" style="display:flex;flex-direction:column;gap:9px">
       <div class="k-tile node-aid-tile">
@@ -137,6 +196,7 @@ export async function renderNode(mount, ctx) {
           · ${esc(t('node.next_refresh', { eta: status.node_next_republish_estimate ? relTime(status.node_next_republish_estimate) : '—' }))}
         </div>
       </div>
+      <div id="custodyMount" class="ra-inline hidden"></div>
       <div id="raMount" class="ra-inline hidden"></div>
     </div>`;
   root.appendChild(card);
@@ -168,6 +228,16 @@ export async function renderNode(mount, ctx) {
     }
   };
 
+  const custodyMount = card.querySelector('#custodyMount');
+  const custodyPanel = mountCustodyHost(custodyMount, ctx, custodyState, {
+    nodeAutoPublishOff: !status.auto_publish,
+  });
+  const custodyBtn = card.querySelector('#custodyOpen');
+  const syncCustodyLamp = (st) => {
+    custodyBtn.innerHTML = `${custodyLampHTML(!!(st && st.config && st.config.enabled))} ${esc(t('custody.host.btn'))}`;
+  };
+  custodyPanel.setOnChange(syncCustodyLamp);
+
   const raMount = card.querySelector('#raMount');
   const raPanel = mountRemoteAdmin(raMount, ctx, ra);
   const raBtn = card.querySelector('#raOpen');
@@ -175,7 +245,25 @@ export async function renderNode(mount, ctx) {
     raBtn.innerHTML = `${lampHTML(!!(st && st.enabled), esc)} ${esc(t('node.ra.btn'))}`;
   };
   raPanel.setOnChange(syncRaLamp);
-  raBtn.onclick = () => raMount.classList.toggle('hidden');
+
+  custodyBtn.onclick = () => {
+    const opening = custodyMount.classList.contains('hidden');
+    custodyMount.classList.toggle('hidden');
+    if (opening) {
+      raMount.classList.add('hidden');
+      custodyPanel.refresh();
+    } else {
+      custodyPanel.syncWatch();
+    }
+  };
+  raBtn.onclick = () => {
+    const opening = raMount.classList.contains('hidden');
+    raMount.classList.toggle('hidden');
+    if (opening) {
+      custodyMount.classList.add('hidden');
+      custodyPanel.syncWatch();
+    }
+  };
 
   const cfgCard = document.createElement('div');
   cfgCard.className = 'card';
@@ -223,6 +311,24 @@ export async function renderNode(mount, ctx) {
       valEl.className = 'cfg-row-v';
       if (k === 'api_token' && val === '***') {
         valEl.innerHTML = `<span class="badge k-tag">set</span>`;
+      } else if (k === 'turn_servers' && Array.isArray(val) && val.length > 0) {
+        const list = document.createElement('div');
+        list.style.cssText = 'display:flex;flex-direction:column;gap:5px';
+        for (const ts of val) {
+          const item = document.createElement('div');
+          item.style.cssText = 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:12.5px';
+          const typ = normTurnType(ts.credential_type);
+          const urls = turnServerURLs(ts);
+          const target = urls.length ? urls.join(', ') : (ts.credential_url || '—');
+          const meta = [];
+          if (ts.username) meta.push(`user=${ts.username}`);
+          if (ts.credential === '***') meta.push('cred=***');
+          if (ts.sign_aid) meta.push('sign_aid');
+          if (ts.ttl_seconds > 0) meta.push(`ttl=${ts.ttl_seconds}s`);
+          item.innerHTML = `<span class="badge k-tag">${esc(typ)}</span><span class="mono" style="word-break:break-all">${esc(target)}</span>${meta.length ? `<span class="muted">${esc(meta.join(' · '))}</span>` : ''}`;
+          list.appendChild(item);
+        }
+        valEl.appendChild(list);
       } else if (cfgIsEmpty(k, val)) {
         const note = CFG_EMPTY_NOTES[k];
         valEl.textContent = note ? `— (${note})` : '—';
@@ -258,6 +364,154 @@ export async function renderNode(mount, ctx) {
     cfgMount.innerHTML = `<div class="cfg-grid" id="cfgForm"></div>`;
     const form = cfgMount.querySelector('#cfgForm');
     const inputs = {};
+    const propSchemas = schema.properties || {};
+
+    function createTurnEditor(initialList) {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;width:100%';
+      const cards = document.createElement('div');
+      cards.style.cssText = 'display:flex;flex-direction:column;gap:8px';
+      wrap.appendChild(cards);
+
+      function addCard(ts = {}) {
+        const box = document.createElement('div');
+        box.className = 'k-tile';
+        box.style.cssText = 'display:flex;flex-direction:column;gap:6px;padding:8px 10px';
+        const initType = normTurnType(ts.credential_type);
+        const hdrLines = ts.headers
+          ? Object.keys(ts.headers).sort().map((hk) => `${hk}: ${ts.headers[hk]}`).join('\n')
+          : '';
+        box.innerHTML = `
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <select data-f="credential_type" style="width:auto">
+              <option value="static"${initType === 'static' ? ' selected' : ''}>static</option>
+              <option value="hmac"${initType === 'hmac' ? ' selected' : ''}>hmac</option>
+              <option value="http"${initType === 'http' ? ' selected' : ''}>http</option>
+            </select>
+            <button type="button" class="btn btn-ghost btn-xs" data-rm>×</button>
+          </div>
+          <label data-g="urls" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">TURN URL(s) (one per line)</span>
+            <textarea data-f="urls" rows="2" style="width:100%" placeholder="turn:turn.example.com:3478?transport=udp"></textarea>
+          </label>
+          <label data-g="credential_url" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">Credential URL (http/https)</span>
+            <input type="text" data-f="credential_url" style="width:100%" placeholder="https://turn.example.com/v1/credentials" />
+          </label>
+          <div data-g="http_opts" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px">
+            <label style="display:flex;align-items:center;gap:4px"><span class="muted">Method</span>
+              <select data-f="method" style="width:auto">
+                <option value="POST"${(ts.method || 'POST').toUpperCase() === 'POST' ? ' selected' : ''}>POST</option>
+                <option value="GET"${(ts.method || '').toUpperCase() === 'GET' ? ' selected' : ''}>GET</option>
+              </select>
+            </label>
+            <label style="display:flex;align-items:center;gap:4px;cursor:pointer">
+              <input type="checkbox" data-f="sign_aid"${ts.sign_aid ? ' checked' : ''} />
+              <span>sign_aid (a2al-http-v1)</span>
+            </label>
+          </div>
+          <label data-g="username" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">Username</span>
+            <input type="text" data-f="username" style="width:100%" placeholder="optional for hmac (defaults to node AID)" />
+          </label>
+          <label data-g="credential" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">Credential / Secret / Authorization (keep *** to preserve)</span>
+            <input type="text" data-f="credential" style="width:100%" autocomplete="off" spellcheck="false" />
+          </label>
+          <label data-g="ttl" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">TTL seconds (optional, default 3600)</span>
+            <input type="number" data-f="ttl_seconds" min="0" style="width:100%" />
+          </label>
+          <label data-g="headers" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">Headers (Key: Value per line, keep *** to preserve)</span>
+            <textarea data-f="headers" rows="2" style="width:100%" autocomplete="off" spellcheck="false"></textarea>
+          </label>
+          <label data-g="body" style="display:flex;flex-direction:column;gap:2px;font-size:12px">
+            <span class="muted">Body (optional, keep *** to preserve)</span>
+            <textarea data-f="body" rows="2" style="width:100%" autocomplete="off" spellcheck="false"></textarea>
+          </label>`;
+        box.querySelector('[data-f="urls"]').value = turnServerURLs(ts).join('\n');
+        box.querySelector('[data-f="credential_url"]').value = ts.credential_url || '';
+        box.querySelector('[data-f="username"]').value = ts.username || '';
+        box.querySelector('[data-f="credential"]').value = ts.credential || '';
+        box.querySelector('[data-f="ttl_seconds"]').value = ts.ttl_seconds > 0 ? String(ts.ttl_seconds) : '';
+        box.querySelector('[data-f="headers"]').value = hdrLines;
+        box.querySelector('[data-f="body"]').value = ts.body || '';
+
+        const typeSel = box.querySelector('[data-f="credential_type"]');
+        const syncVis = () => {
+          const typ = typeSel.value;
+          const isHTTP = typ === 'http';
+          const isHMAC = typ === 'hmac';
+          box.querySelector('[data-g="credential_url"]').style.display = isHTTP ? 'flex' : 'none';
+          box.querySelector('[data-g="http_opts"]').style.display = isHTTP ? 'flex' : 'none';
+          box.querySelector('[data-g="headers"]').style.display = isHTTP ? 'flex' : 'none';
+          box.querySelector('[data-g="body"]').style.display = isHTTP ? 'flex' : 'none';
+          box.querySelector('[data-g="username"]').style.display = isHTTP ? 'none' : 'flex';
+          box.querySelector('[data-g="ttl"]').style.display = isHMAC ? 'flex' : 'none';
+        };
+        typeSel.onchange = syncVis;
+        syncVis();
+        box.querySelector('[data-rm]').onclick = () => box.remove();
+        cards.appendChild(box);
+      }
+
+      for (const ts of (Array.isArray(initialList) ? initialList : [])) {
+        addCard(ts);
+      }
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'btn btn-secondary btn-xs';
+      addBtn.style.alignSelf = 'flex-start';
+      addBtn.textContent = '+ TURN';
+      addBtn.onclick = () => addCard({ credential_type: 'hmac' });
+      wrap.appendChild(addBtn);
+
+      wrap.readValue = () => {
+        const list = [];
+        for (const box of cards.children) {
+          const typ = box.querySelector('[data-f="credential_type"]').value;
+          const urls = box.querySelector('[data-f="urls"]').value
+            .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+          const item = { credential_type: typ };
+          if (urls.length === 1) item.url = urls[0];
+          else if (urls.length > 1) item.urls = urls;
+          if (typ === 'http') {
+            const curl = box.querySelector('[data-f="credential_url"]').value.trim();
+            if (curl) item.credential_url = curl;
+            const meth = box.querySelector('[data-f="method"]').value;
+            if (meth) item.method = meth;
+            if (box.querySelector('[data-f="sign_aid"]').checked) item.sign_aid = true;
+            const hdrRaw = box.querySelector('[data-f="headers"]').value.split(/\r?\n/);
+            const hdrs = {};
+            for (const line of hdrRaw) {
+              const idx = line.indexOf(':');
+              if (idx > 0) {
+                const hk = line.slice(0, idx).trim();
+                const hv = line.slice(idx + 1).trim();
+                if (hk) hdrs[hk] = hv;
+              }
+            }
+            if (Object.keys(hdrs).length > 0) item.headers = hdrs;
+            const bval = box.querySelector('[data-f="body"]').value;
+            if (bval) item.body = bval;
+          } else {
+            const uval = box.querySelector('[data-f="username"]').value.trim();
+            if (uval) item.username = uval;
+            if (typ === 'hmac') {
+              const ttl = parseInt(box.querySelector('[data-f="ttl_seconds"]').value.trim(), 10);
+              if (!Number.isNaN(ttl) && ttl > 0) item.ttl_seconds = ttl;
+            }
+          }
+          const cval = box.querySelector('[data-f="credential"]').value.trim();
+          if (cval) item.credential = cval;
+          list.push(item);
+        }
+        return list;
+      };
+      return wrap;
+    }
+
     for (const k of props) {
       const row = document.createElement('div');
       row.className = 'cfg-row';
@@ -274,13 +528,27 @@ export async function renderNode(mount, ctx) {
       const valEl = document.createElement('div');
       valEl.className = 'cfg-row-v';
       const v = cfg[k];
+      const ps = propSchemas[k] || {};
       let inp;
-      if (k === 'bootstrap') {
+      if (k === 'turn_servers') {
+        inp = createTurnEditor(v);
+      } else if (k === 'bootstrap') {
         inp = document.createElement('textarea');
         inp.rows = 2;
         inp.style.width = '100%';
         inp.value = Array.isArray(v) ? v.join('\n') : '';
-      } else if (typeof v === 'boolean') {
+      } else if (Array.isArray(ps.enum)) {
+        inp = document.createElement('select');
+        inp.style.width = '100%';
+        const cur = v || CFG_DEFAULTS[k] || ps.enum[0];
+        for (const optVal of ps.enum) {
+          const opt = document.createElement('option');
+          opt.value = optVal;
+          opt.textContent = optVal;
+          if (optVal === cur) opt.selected = true;
+          inp.appendChild(opt);
+        }
+      } else if (ps.type === 'boolean' || typeof v === 'boolean') {
         inp = document.createElement('input');
         inp.type = 'checkbox';
         inp.checked = !!v;
@@ -308,11 +576,20 @@ export async function renderNode(mount, ctx) {
       for (const k of props) {
         const inp = inputs[k];
         const orig = cfg[k];
-        if (k === 'bootstrap') {
+        const ps = propSchemas[k] || {};
+        if (k === 'turn_servers') {
+          const next = inp.readValue();
+          if (JSON.stringify(normalizeTurnListForCompare(next)) !== JSON.stringify(normalizeTurnListForCompare(orig))) {
+            patch[k] = next;
+          }
+        } else if (k === 'bootstrap') {
           const lines = inp.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
           if (JSON.stringify(lines) !== JSON.stringify(orig || [])) patch[k] = lines;
-        } else if (typeof orig === 'boolean') {
-          if (inp.checked !== orig) patch[k] = inp.checked;
+        } else if (Array.isArray(ps.enum)) {
+          const curOrig = orig || CFG_DEFAULTS[k] || ps.enum[0];
+          if (inp.value !== curOrig) patch[k] = inp.value;
+        } else if (ps.type === 'boolean' || typeof orig === 'boolean') {
+          if (inp.checked !== Boolean(orig)) patch[k] = inp.checked;
         } else {
           const s = inp.value.trim();
           if (k === 'min_observed_peers') {

@@ -214,6 +214,9 @@ func (d *Daemon) scheduleHitchRefresh(aid a2al.Address) {
 // the registry for the same reason as syncLocalReceiveKeys: only registered AIDs
 // have a readable mailbox.
 func (d *Daemon) isLocalAID(aid a2al.Address) bool {
+	if d.reg == nil {
+		return false
+	}
 	d.regMu.RLock()
 	e := d.reg.Get(aid)
 	d.regMu.RUnlock()
